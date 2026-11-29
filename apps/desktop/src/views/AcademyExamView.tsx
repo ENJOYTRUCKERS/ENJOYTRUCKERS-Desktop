@@ -13,6 +13,7 @@ import {
   MonitorOff,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   Square,
   Stethoscope,
   UploadCloud,
@@ -62,6 +63,20 @@ interface UploadProgressPayload {
   uploadedBytes: number;
   totalBytes: number;
   percent: number;
+}
+
+interface LiveAiEvent {
+  elapsedSec: number;
+  timestampLabel: string;
+  modelUsed: string;
+  inAcademy: boolean;
+  scenarioLikelyFinalExam: boolean;
+  cameraType: "interior" | "lean_out" | "exterior" | "menu" | "unknown";
+  cameraViolation: boolean;
+  clearScreenDetected: boolean;
+  shortMessage: string;
+  isMovingNow: boolean;
+  speedKmh: number;
 }
 
 type ExamStep = "ready" | "recording" | "uploading" | "done" | "error";
@@ -129,6 +144,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
   const [activeExamId, setActiveExamId] = useState<string>("");
   const [activeExamCode, setActiveExamCode] = useState<string>("");
   const [liveStats, setLiveStats] = useState<AcademyLiveStats | null>(null);
+  const [liveAiLatest, setLiveAiLatest] = useState<LiveAiEvent | null>(null);
+  const [liveAiViolationCount, setLiveAiViolationCount] = useState<number>(0);
   const [capturedGameProc, setCapturedGameProc] = useState<string>("");
   const [uploadProgress, setUploadProgress] =
     useState<UploadProgressPayload | null>(null);
@@ -143,6 +160,17 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const captureVideoRef = useRef<HTMLVideoElement | null>(null);
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveAiEventsRef = useRef<LiveAiEvent[]>([]);
+  const liveCheckBusyRef = useRef<boolean>(false);
+  const lastLiveCheckMsRef = useRef<number>(0);
+  const hadMovedForLiveRef = useRef<boolean>(false);
+  const latestMotionRef = useRef<{ speedKmh: number; gear: number; isMovingNow: boolean }>({
+    speedKmh: 0,
+    gear: 0,
+    isMovingNow: false,
+  });
   const audioCtxRef = useRef<AudioContext | null>(null);
   const nextAudioTimeRef = useRef<number>(0);
   const pcmUnlistenRef = useRef<UnlistenFn | null>(null);
@@ -235,6 +263,95 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     return () => clearInterval(timer);
   }, [step]);
 
+  useEffect(() => {
+    const spd = Math.abs(telemetry.speed || 0);
+    const moving = Boolean(liveStats?.isMovingNow) || spd > 0.5;
+    if (moving) hadMovedForLiveRef.current = true;
+    latestMotionRef.current = {
+      speedKmh: spd,
+      gear: Math.round(telemetry.gear || 0),
+      isMovingNow: moving,
+    };
+  }, [telemetry.speed, telemetry.gear, liveStats?.isMovingNow]);
+
+  // Hybrid Layer 1: Periodic lightweight frame inspection with Flash Lite chain
+  useEffect(() => {
+    if (step !== "recording" || !activeExamId || !telemetryToken) return;
+
+    const timer = setInterval(() => {
+      if (liveCheckBusyRef.current) return;
+      if (liveAiEventsRef.current.length >= 60) return;
+
+      const vid = captureVideoRef.current;
+      if (!vid || vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) {
+        return;
+      }
+
+      const nowMs = Date.now();
+      const elapsedSec = Math.max(0, Math.round((nowMs - recordingStartMsRef.current) / 1000));
+      const sinceLastMs = nowMs - lastLiveCheckMsRef.current;
+      const motion = latestMotionRef.current;
+
+      const isInitialCheck = liveAiEventsRef.current.length === 0 && elapsedSec >= 3;
+      const isMovingCheck = motion.isMovingNow && sinceLastMs >= 6000;
+      const isStationaryAfterMove = !motion.isMovingNow && hadMovedForLiveRef.current && sinceLastMs >= 8000;
+      const isHeartbeatCheck = sinceLastMs >= 20000;
+
+      if (!isInitialCheck && !isMovingCheck && !isStationaryAfterMove && !isHeartbeatCheck) {
+        return;
+      }
+
+      let canvas = captureCanvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement("canvas");
+        canvas.width = 640;
+        canvas.height = 360;
+        captureCanvasRef.current = canvas;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+      const imageBase64 = canvas.toDataURL("image/jpeg", 0.65);
+
+      liveCheckBusyRef.current = true;
+      lastLiveCheckMsRef.current = nowMs;
+
+      fetch(`${portalUrl}/api/desktop/academy-exam/${activeExamId}/live-check`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${telemetryToken}`,
+        },
+        body: JSON.stringify({
+          imageBase64,
+          mimeType: "image/jpeg",
+          elapsedSec,
+          isMovingNow: motion.isMovingNow,
+          speedKmh: motion.speedKmh,
+          gear: motion.gear,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.success && data?.event) {
+            const ev = data.event as LiveAiEvent;
+            liveAiEventsRef.current = [...liveAiEventsRef.current, ev];
+            setLiveAiLatest(ev);
+            if (ev.cameraViolation) {
+              setLiveAiViolationCount((c) => c + 1);
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          liveCheckBusyRef.current = false;
+        });
+    }, 1500);
+
+    return () => clearInterval(timer);
+  }, [step, activeExamId, portalUrl, telemetryToken]);
+
   // Listen to upload progress from Rust
   useEffect(() => {
     const unlistenPromise = listen<UploadProgressPayload>(
@@ -275,6 +392,13 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         }
       }
       mediaStreamRef.current = null;
+    }
+    if (captureVideoRef.current) {
+      try {
+        captureVideoRef.current.srcObject = null;
+      } catch {
+        // ignore
+      }
     }
   }, []);
 
@@ -513,6 +637,19 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       }
 
       mediaStreamRef.current = displayStream;
+      if (captureVideoRef.current) {
+        try {
+          captureVideoRef.current.srcObject = new MediaStream([videoTrack]);
+          void captureVideoRef.current.play().catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
+      liveAiEventsRef.current = [];
+      setLiveAiLatest(null);
+      setLiveAiViolationCount(0);
+      lastLiveCheckMsRef.current = 0;
+      hadMovedForLiveRef.current = false;
       mediaRecorderRef.current = recorder;
       recordingStartMsRef.current = Date.now();
       recorder.start(2000);
@@ -631,6 +768,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         hazardUsageCount: telResult.stats.hazardUsageCount,
         movingIntervals: telResult.movingIntervals,
         traceGzipBase64: telResult.traceGzipBase64,
+        liveAiEvents: liveAiEventsRef.current,
         fileName,
         mimeType,
         videoHasAudio: hasAudio,
@@ -711,6 +849,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
   return (
     <div className="flex-1 bg-[#0c0f1a] text-white flex flex-col min-h-0 overflow-hidden">
+      <video ref={captureVideoRef} muted playsInline className="hidden" />
       {/* Header: Dedicated Trainee Mode vs Normal Instructor/Driver Mode */}
       <div className="flex items-center justify-between px-4 py-2 bg-[#14182a] border-b border-white/10 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -861,6 +1000,46 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
                 <div className="font-mono font-black text-sm">
                   +{((liveStats?.damageDelta ?? 0) * 100).toFixed(1)}%
                 </div>
+              </div>
+            </div>
+
+            {/* Hybrid Layer 1: Live AI Monitor Strip */}
+            <div
+              className={`p-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                liveAiLatest?.cameraViolation
+                  ? "bg-red-600/30 border-red-400 text-red-100"
+                  : liveAiLatest?.clearScreenDetected
+                  ? "bg-emerald-600/25 border-emerald-400 text-emerald-100"
+                  : liveAiLatest && !liveAiLatest.inAcademy
+                  ? "bg-amber-500/25 border-amber-400 text-amber-100"
+                  : "bg-black/40 border-white/10 text-zinc-200"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Sparkles className="w-3.5 h-3.5 text-[#ff1155] shrink-0" />
+                <span className="truncate font-bold">
+                  {liveAiLatest
+                    ? liveAiLatest.cameraViolation
+                      ? `⚠️ 外部視点検知！車内/リーンアウトに戻してください (${liveAiLatest.timestampLabel})`
+                      : liveAiLatest.clearScreenDetected
+                      ? "✅ クリア画面を検知しました！「試験終了＆自動提出」を押してください"
+                      : !liveAiLatest.inAcademy
+                      ? "⚠️ ドライビングアカデミー画面が確認できません（5.最終試験を開いてください）"
+                      : `AI監視正常: ${liveAiLatest.shortMessage}`
+                    : "AIリアルタイム監視待機中（走行開始後・数秒おきに自動チェック）"}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
+                {liveAiViolationCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
+                    警告 {liveAiViolationCount}
+                  </span>
+                )}
+                {liveAiLatest && (
+                  <span className="px-1.5 py-0.5 rounded bg-white/10 text-zinc-300">
+                    {liveAiLatest.modelUsed}
+                  </span>
+                )}
               </div>
             </div>
 
