@@ -13,6 +13,8 @@ pub struct Ets2WindowProbe {
     pub width: u32,
     pub height: u32,
     pub native_supported: bool,
+    pub hdr_enabled: bool,
+    pub sdr_white_nits: u32,
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -29,6 +31,8 @@ pub struct NativeRecordingInfo {
     pub ext: String,
     pub has_audio: bool,
     pub output_path: String,
+    pub hdr_enabled: bool,
+    pub sdr_white_nits: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -46,6 +50,13 @@ mod win_impl {
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
     use tauri::{AppHandle, Emitter};
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
     use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
     use windows_capture::encoder::{
         AudioSettingsBuilder, AudioSettingsSubType, ContainerSettingsBuilder, ImageEncoder,
@@ -65,10 +76,163 @@ mod win_impl {
     const SNAP_W: u32 = 640;
     const SNAP_H: u32 = 360;
 
+    /// IEEE 754 binary16 (half float) -> f32 デコード
+    #[inline]
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits & 0x8000) as u32) << 16;
+        let exp = ((bits >> 10) & 0x1F) as i32;
+        let mant = (bits & 0x03FF) as u32;
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            let new_exp = ((e + 127) as u32) << 23;
+            let new_mant = (m & 0x03FF) << 13;
+            return f32::from_bits(sign | new_exp | new_mant);
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+        }
+        let new_exp = ((exp - 15 + 127) as u32) << 23;
+        let new_mant = mant << 13;
+        f32::from_bits(sign | new_exp | new_mant)
+    }
+
+    /// Windows HDR scRGB (Rgba16F) -> SDR sRGB (u8) の 64KB 高速トーンマッピング LUT を構築する
+    fn build_hdr_to_sdr_lut(sdr_white_scale: f32) -> Vec<u8> {
+        let scale = sdr_white_scale.max(0.5);
+        let mut lut = vec![0u8; 65536];
+        for i in 0..65536u32 {
+            let lin = f16_to_f32(i as u16);
+            if !lin.is_finite() || lin <= 0.0 {
+                lut[i as usize] = 0;
+                continue;
+            }
+            // scRGB 1.0 (=80 nits) を Windows の SDR コンテンツ輝度倍率で正規化
+            let x = lin / scale;
+            // 0..=0.85 は 1:1 で色味を忠実保持し、0.85超のHDRハイライトは白飛びせず滑らかに圧縮
+            let mapped = if x <= 0.85 {
+                x
+            } else {
+                let over = x - 0.85;
+                (0.85 + 0.15 * (over / (over + 0.15))).min(1.0)
+            };
+            let srgb = if mapped <= 0.0031308 {
+                12.92 * mapped
+            } else {
+                1.055 * mapped.powf(1.0 / 2.4) - 0.055
+            };
+            lut[i as usize] = (srgb.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        lut
+    }
+
+    /// 対象モニター（未一致時は先頭モニター）の Windows HDR 有効状態と SDR White Level 倍率を取得する
+    fn detect_monitor_hdr_info(device_name: Option<&str>) -> (bool, f32) {
+        let mut number_of_paths = 0u32;
+        let mut number_of_modes = 0u32;
+        if unsafe {
+            GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut number_of_paths,
+                &mut number_of_modes,
+            )
+        }
+        .is_err()
+            || number_of_paths == 0
+        {
+            return (false, 1.0);
+        }
+
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); number_of_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); number_of_modes as usize];
+        if unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut number_of_paths,
+                paths.as_mut_ptr(),
+                &mut number_of_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        }
+        .is_err()
+        {
+            return (false, 1.0);
+        }
+
+        let mut fallback_result: Option<(bool, f32)> = None;
+
+        for path in &paths {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+
+            let view_name = if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0 {
+                let slice = &source.viewGdiDeviceName;
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                String::from_utf16_lossy(&slice[..end])
+            } else {
+                String::new()
+            };
+
+            let mut color_info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+            color_info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            color_info.header.size =
+                std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+            color_info.header.adapterId = path.targetInfo.adapterId;
+            color_info.header.id = path.targetInfo.id;
+
+            if unsafe { DisplayConfigGetDeviceInfo(&mut color_info.header) } != 0 {
+                continue;
+            }
+
+            // bit 1 = advancedColorEnabled (HDR/WCG active)
+            let hdr_enabled = unsafe { (color_info.Anonymous.value & 0x2) != 0 };
+            let mut sdr_scale = if hdr_enabled { 2.5f32 } else { 1.0f32 };
+
+            if hdr_enabled {
+                let mut white_level = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+                white_level.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+                white_level.header.size =
+                    std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+                white_level.header.adapterId = path.targetInfo.adapterId;
+                white_level.header.id = path.targetInfo.id;
+
+                if unsafe { DisplayConfigGetDeviceInfo(&mut white_level.header) } == 0
+                    && white_level.SDRWhiteLevel > 0
+                {
+                    sdr_scale = (white_level.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 6.0);
+                }
+            }
+
+            if let Some(target_dev) = device_name {
+                if !view_name.is_empty() && view_name.eq_ignore_ascii_case(target_dev) {
+                    return (hdr_enabled, sdr_scale);
+                }
+            }
+            if fallback_result.is_none() {
+                fallback_result = Some((hdr_enabled, sdr_scale));
+            }
+        }
+
+        fallback_result.unwrap_or((false, 1.0))
+    }
+
     pub struct NativeCaptureFlags {
         output_path: PathBuf,
         target_fps: u32,
         video_bitrate_bps: u32,
+        hdr_enabled: bool,
+        hdr_lut: Vec<u8>,
         pcm_queue: Arc<Mutex<VecDeque<u8>>>,
         audio_running: Arc<AtomicBool>,
         encoder: Arc<Mutex<Option<VideoEncoder>>>,
@@ -84,7 +248,10 @@ mod win_impl {
         last_encoded_ticks: Option<i64>,
         emitted_audio_samples: u64,
         initialized_encoder: bool,
-        scratch_bgra: Vec<u8>,
+        enc_w: u32,
+        enc_h: u32,
+        scratch_raw: Vec<u8>,
+        hdr_bgra_bottom_up: Vec<u8>,
         scaled_bgra: Vec<u8>,
     }
 
@@ -97,36 +264,81 @@ mod win_impl {
             }
         }
 
-        fn capture_jpeg_snapshot(&mut self, frame: &mut Frame) -> Result<String, String> {
-            let buf = frame.buffer().map_err(|e| e.to_string())?;
-            let src_w = buf.width();
-            let src_h = buf.height();
+        fn encode_bgra_snapshot_slice(
+            src: &[u8],
+            src_w: u32,
+            src_h: u32,
+            bottom_up: bool,
+            scaled_bgra: &mut Vec<u8>,
+        ) -> Result<String, String> {
             if src_w == 0 || src_h == 0 {
                 return Err("Empty frame buffer".to_string());
             }
-            let src = buf.as_nopadding_buffer(&mut self.scratch_bgra);
             let dst_len = (SNAP_W * SNAP_H * 4) as usize;
-            if self.scaled_bgra.len() != dst_len {
-                self.scaled_bgra.resize(dst_len, 0);
+            if scaled_bgra.len() != dst_len {
+                scaled_bgra.resize(dst_len, 0);
             }
             for y in 0..SNAP_H {
-                let sy = ((y as u64 * src_h as u64) / SNAP_H as u64) as usize;
+                let sy_top = ((y as u64 * src_h as u64) / SNAP_H as u64) as usize;
+                let sy = if bottom_up {
+                    (src_h as usize).saturating_sub(1).saturating_sub(sy_top)
+                } else {
+                    sy_top
+                };
                 let row_off = sy * (src_w as usize) * 4;
                 let dst_row = (y as usize) * (SNAP_W as usize) * 4;
                 for x in 0..SNAP_W {
                     let sx = ((x as u64 * src_w as u64) / SNAP_W as u64) as usize;
                     let si = row_off + sx * 4;
                     let di = dst_row + (x as usize) * 4;
-                    if si + 4 <= src.len() && di + 4 <= self.scaled_bgra.len() {
-                        self.scaled_bgra[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                    if si + 4 <= src.len() && di + 4 <= scaled_bgra.len() {
+                        scaled_bgra[di..di + 4].copy_from_slice(&src[si..si + 4]);
                     }
                 }
             }
             let jpg = ImageEncoder::new(ImageFormat::Jpeg, ImageEncoderPixelFormat::Bgra8)
                 .map_err(|e| format!("{:?}", e))?
-                .encode(&self.scaled_bgra, SNAP_W, SNAP_H)
+                .encode(scaled_bgra, SNAP_W, SNAP_H)
                 .map_err(|e| format!("{:?}", e))?;
             Ok(b64.encode(&jpg))
+        }
+
+        fn convert_rgba16f_to_bottom_up_bgra(&mut self, frame: &mut Frame) -> Result<(), String> {
+            let buf = frame.buffer().map_err(|e| e.to_string())?;
+            let src_w = buf.width();
+            let src_h = buf.height();
+            let src = buf.as_nopadding_buffer(&mut self.scratch_raw);
+
+            let dst_len = (self.enc_w as usize) * (self.enc_h as usize) * 4;
+            if self.hdr_bgra_bottom_up.len() != dst_len {
+                self.hdr_bgra_bottom_up.resize(dst_len, 0);
+            }
+
+            let copy_w = (src_w.min(self.enc_w)) as usize;
+            let copy_h = (src_h.min(self.enc_h)) as usize;
+            let enc_w_us = self.enc_w as usize;
+            let enc_h_us = self.enc_h as usize;
+            let src_w_us = src_w as usize;
+            let lut = &self.flags.hdr_lut;
+
+            for y in 0..copy_h {
+                let src_row = y * src_w_us * 8;
+                let dst_row = (enc_h_us - 1 - y) * enc_w_us * 4;
+                for x in 0..copy_w {
+                    let si = src_row + x * 8;
+                    let di = dst_row + x * 4;
+                    if si + 8 <= src.len() && di + 4 <= self.hdr_bgra_bottom_up.len() {
+                        let r16 = u16::from_le_bytes([src[si], src[si + 1]]) as usize;
+                        let g16 = u16::from_le_bytes([src[si + 2], src[si + 3]]) as usize;
+                        let b16 = u16::from_le_bytes([src[si + 4], src[si + 5]]) as usize;
+                        self.hdr_bgra_bottom_up[di] = lut[b16];
+                        self.hdr_bgra_bottom_up[di + 1] = lut[g16];
+                        self.hdr_bgra_bottom_up[di + 2] = lut[r16];
+                        self.hdr_bgra_bottom_up[di + 3] = 255;
+                    }
+                }
+            }
+            Ok(())
         }
     }
 
@@ -141,7 +353,10 @@ mod win_impl {
                 last_encoded_ticks: None,
                 emitted_audio_samples: 0,
                 initialized_encoder: false,
-                scratch_bgra: Vec::new(),
+                enc_w: 0,
+                enc_h: 0,
+                scratch_raw: Vec::new(),
+                hdr_bgra_bottom_up: Vec::new(),
                 scaled_bgra: vec![0u8; (SNAP_W * SNAP_H * 4) as usize],
             })
         }
@@ -151,16 +366,15 @@ mod win_impl {
             frame: &mut Frame,
             capture_control: InternalCaptureControl,
         ) -> Result<(), Self::Error> {
-            let ts_ticks = frame
-                .timestamp()
-                .map(|t| t.Duration)
-                .unwrap_or(0);
+            let ts_ticks = frame.timestamp().map(|t| t.Duration).unwrap_or(0);
 
             if !self.initialized_encoder {
                 let raw_w = frame.width().max(320);
                 let raw_h = frame.height().max(240);
                 let enc_w = (raw_w + 1) & !1;
                 let enc_h = (raw_h + 1) & !1;
+                self.enc_w = enc_w;
+                self.enc_h = enc_h;
 
                 let enc_res = VideoEncoder::new(
                     VideoSettingsBuilder::new(enc_w, enc_h)
@@ -201,7 +415,36 @@ mod win_impl {
                     ((10_000_000i64 / self.flags.target_fps.max(1) as i64) * 85) / 100;
                 if ts_ticks - prev_ticks < min_interval_ticks {
                     if self.flags.snapshot_requested.swap(false, Ordering::AcqRel) {
-                        if let Ok(encoded) = self.capture_jpeg_snapshot(frame) {
+                        let snap_res = if self.flags.hdr_enabled {
+                            if self.convert_rgba16f_to_bottom_up_bgra(frame).is_ok() {
+                                Self::encode_bgra_snapshot_slice(
+                                    &self.hdr_bgra_bottom_up,
+                                    self.enc_w,
+                                    self.enc_h,
+                                    true,
+                                    &mut self.scaled_bgra,
+                                )
+                            } else {
+                                Err("HDR snapshot conversion failed".to_string())
+                            }
+                        } else {
+                            match frame.buffer() {
+                                Ok(buf) => {
+                                    let sw = buf.width();
+                                    let sh = buf.height();
+                                    let src = buf.as_nopadding_buffer(&mut self.scratch_raw);
+                                    Self::encode_bgra_snapshot_slice(
+                                        src,
+                                        sw,
+                                        sh,
+                                        false,
+                                        &mut self.scaled_bgra,
+                                    )
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        };
+                        if let Ok(encoded) = snap_res {
                             if let Ok(mut g) = self.flags.latest_snapshot_b64.lock() {
                                 *g = Some(encoded);
                             }
@@ -214,10 +457,37 @@ mod win_impl {
 
             let should_snap = self.flags.snapshot_requested.swap(false, Ordering::AcqRel)
                 || self.emitted_audio_samples == 0;
-            if should_snap {
-                if let Ok(encoded) = self.capture_jpeg_snapshot(frame) {
-                    if let Ok(mut g) = self.flags.latest_snapshot_b64.lock() {
-                        *g = Some(encoded);
+
+            if self.flags.hdr_enabled {
+                self.convert_rgba16f_to_bottom_up_bgra(frame)?;
+                if should_snap {
+                    if let Ok(encoded) = Self::encode_bgra_snapshot_slice(
+                        &self.hdr_bgra_bottom_up,
+                        self.enc_w,
+                        self.enc_h,
+                        true,
+                        &mut self.scaled_bgra,
+                    ) {
+                        if let Ok(mut g) = self.flags.latest_snapshot_b64.lock() {
+                            *g = Some(encoded);
+                        }
+                    }
+                }
+            } else if should_snap {
+                if let Ok(buf) = frame.buffer() {
+                    let sw = buf.width();
+                    let sh = buf.height();
+                    let src = buf.as_nopadding_buffer(&mut self.scratch_raw);
+                    if let Ok(encoded) = Self::encode_bgra_snapshot_slice(
+                        src,
+                        sw,
+                        sh,
+                        false,
+                        &mut self.scaled_bgra,
+                    ) {
+                        if let Ok(mut g) = self.flags.latest_snapshot_b64.lock() {
+                            *g = Some(encoded);
+                        }
                     }
                 }
             }
@@ -246,11 +516,20 @@ mod win_impl {
             if audio_chunk.len() < needed_bytes {
                 audio_chunk.resize(needed_bytes, 0);
             }
-            self.emitted_audio_samples = self.emitted_audio_samples.saturating_add(delta_samples as u64);
+            self.emitted_audio_samples =
+                self.emitted_audio_samples.saturating_add(delta_samples as u64);
 
             if let Ok(mut guard) = self.flags.encoder.lock() {
                 if let Some(encoder) = guard.as_mut() {
-                    if let Err(e) = encoder.send_frame_with_audio(frame, &audio_chunk) {
+                    if self.flags.hdr_enabled {
+                        if let Err(e) = encoder.send_frame_buffer(&self.hdr_bgra_bottom_up, ts_ticks)
+                        {
+                            return Err(format!("HDR 映像エンコード送信エラー: {:?}", e));
+                        }
+                        if let Err(e) = encoder.send_audio_buffer(&audio_chunk, 0) {
+                            return Err(format!("音声エンコード送信エラー: {:?}", e));
+                        }
+                    } else if let Err(e) = encoder.send_frame_with_audio(frame, &audio_chunk) {
                         return Err(format!("映像エンコード送信エラー: {:?}", e));
                     }
                 }
@@ -329,21 +608,29 @@ mod win_impl {
 
     pub fn probe_ets2_window_impl() -> Ets2WindowProbe {
         match find_ets2_window() {
-            Some((_w, pid, proc_name, title, width, height)) => Ets2WindowProbe {
-                found: true,
-                pid: Some(pid),
-                process_name: Some(proc_name),
-                title: Some(if title.is_empty() {
-                    "Euro Truck Simulator 2".to_string()
-                } else {
-                    title
-                }),
-                width,
-                height,
-                native_supported: true,
-            },
+            Some((w, pid, proc_name, title, width, height)) => {
+                let dev_name = w.monitor().and_then(|m| m.device_name().ok());
+                let (hdr_enabled, sdr_scale) = detect_monitor_hdr_info(dev_name.as_deref());
+                let sdr_white_nits = (sdr_scale * 80.0).round() as u32;
+                Ets2WindowProbe {
+                    found: true,
+                    pid: Some(pid),
+                    process_name: Some(proc_name),
+                    title: Some(if title.is_empty() {
+                        "Euro Truck Simulator 2".to_string()
+                    } else {
+                        title
+                    }),
+                    width,
+                    height,
+                    native_supported: true,
+                    hdr_enabled,
+                    sdr_white_nits,
+                }
+            }
             None => {
                 let proc_only = game_audio::find_ets2_process();
+                let (hdr_enabled, sdr_scale) = detect_monitor_hdr_info(None);
                 Ets2WindowProbe {
                     found: false,
                     pid: proc_only.as_ref().map(|p| p.0),
@@ -352,6 +639,8 @@ mod win_impl {
                     width: 0,
                     height: 0,
                     native_supported: true,
+                    hdr_enabled,
+                    sdr_white_nits: (sdr_scale * 80.0).round() as u32,
                 }
             }
         }
@@ -403,6 +692,15 @@ mod win_impl {
             );
         };
 
+        let dev_name = window.monitor().and_then(|m| m.device_name().ok());
+        let (hdr_enabled, sdr_scale) = detect_monitor_hdr_info(dev_name.as_deref());
+        let sdr_white_nits = (sdr_scale * 80.0).round() as u32;
+        let hdr_lut = if hdr_enabled {
+            build_hdr_to_sdr_lut(sdr_scale)
+        } else {
+            Vec::new()
+        };
+
         let safe_fps = fps.clamp(24, 60);
         let safe_bitrate = video_bitrate_bps.clamp(1_500_000, 12_000_000);
 
@@ -426,6 +724,8 @@ mod win_impl {
             output_path: output_path.clone(),
             target_fps: safe_fps,
             video_bitrate_bps: safe_bitrate,
+            hdr_enabled,
+            hdr_lut,
             pcm_queue,
             audio_running: Arc::clone(&audio_running),
             encoder: Arc::clone(&encoder),
@@ -433,6 +733,12 @@ mod win_impl {
             snapshot_requested: Arc::clone(&snapshot_requested),
             latest_snapshot_b64: Arc::clone(&latest_snapshot_b64),
             app: app.clone(),
+        };
+
+        let color_format = if hdr_enabled {
+            ColorFormat::Rgba16F
+        } else {
+            ColorFormat::Bgra8
         };
 
         let settings = Settings::new(
@@ -444,7 +750,7 @@ mod win_impl {
                 1_000_000 / safe_fps as u64,
             )),
             DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
+            color_format,
             flags,
         );
 
@@ -498,6 +804,8 @@ mod win_impl {
             ext: "mp4".to_string(),
             has_audio: true,
             output_path: output_path.to_string_lossy().to_string(),
+            hdr_enabled,
+            sdr_white_nits,
         })
     }
 
@@ -583,6 +891,8 @@ mod stub_impl {
             width: 0,
             height: 0,
             native_supported: false,
+            hdr_enabled: false,
+            sdr_white_nits: 80,
         }
     }
 
