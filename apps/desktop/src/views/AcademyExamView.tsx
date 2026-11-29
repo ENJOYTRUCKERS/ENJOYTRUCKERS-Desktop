@@ -71,6 +71,7 @@ interface LiveAiEvent {
   modelUsed: string;
   inAcademy: boolean;
   scenarioLikelyFinalExam: boolean;
+  detectedScenario?: "part1" | "part2" | "other" | "unknown";
   cameraType: "interior" | "lean_out" | "exterior" | "menu" | "unknown";
   cameraViolation: boolean;
   clearScreenDetected: boolean;
@@ -78,6 +79,8 @@ interface LiveAiEvent {
   isMovingNow: boolean;
   speedKmh: number;
 }
+
+type ScenarioPartProgress = "pending" | "active" | "cleared";
 
 type ExamStep = "ready" | "recording" | "uploading" | "done" | "error";
 
@@ -146,6 +149,10 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
   const [liveStats, setLiveStats] = useState<AcademyLiveStats | null>(null);
   const [liveAiLatest, setLiveAiLatest] = useState<LiveAiEvent | null>(null);
   const [liveAiViolationCount, setLiveAiViolationCount] = useState<number>(0);
+  const [livePartStatus, setLivePartStatus] = useState<{
+    part1: ScenarioPartProgress;
+    part2: ScenarioPartProgress;
+  }>({ part1: "pending", part2: "pending" });
   const [capturedGameProc, setCapturedGameProc] = useState<string>("");
   const [uploadProgress, setUploadProgress] =
     useState<UploadProgressPayload | null>(null);
@@ -280,7 +287,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
     const timer = setInterval(() => {
       if (liveCheckBusyRef.current) return;
-      if (liveAiEventsRef.current.length >= 60) return;
+      if (liveAiEventsRef.current.length >= 150) return;
 
       const vid = captureVideoRef.current;
       if (!vid || vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) {
@@ -293,7 +300,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       const motion = latestMotionRef.current;
 
       const isInitialCheck = liveAiEventsRef.current.length === 0 && elapsedSec >= 3;
-      const isMovingCheck = motion.isMovingNow && sinceLastMs >= 6000;
+      const isMovingCheck = motion.isMovingNow && sinceLastMs >= 8000;
       const isStationaryAfterMove = !motion.isMovingNow && hadMovedForLiveRef.current && sinceLastMs >= 8000;
       const isHeartbeatCheck = sinceLastMs >= 20000;
 
@@ -338,6 +345,17 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
             const ev = data.event as LiveAiEvent;
             liveAiEventsRef.current = [...liveAiEventsRef.current, ev];
             setLiveAiLatest(ev);
+            if (ev.detectedScenario === "part1" || ev.detectedScenario === "part2") {
+              const key = ev.detectedScenario;
+              setLivePartStatus((prev) => ({
+                ...prev,
+                [key]: ev.clearScreenDetected
+                  ? "cleared"
+                  : prev[key] === "cleared"
+                  ? "cleared"
+                  : "active",
+              }));
+            }
             if (ev.cameraViolation) {
               setLiveAiViolationCount((c) => c + 1);
             }
@@ -648,6 +666,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       liveAiEventsRef.current = [];
       setLiveAiLatest(null);
       setLiveAiViolationCount(0);
+      setLivePartStatus({ part1: "pending", part2: "pending" });
       lastLiveCheckMsRef.current = 0;
       hadMovedForLiveRef.current = false;
       mediaRecorderRef.current = recorder;
@@ -1003,43 +1022,83 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               </div>
             </div>
 
-            {/* Hybrid Layer 1: Live AI Monitor Strip */}
-            <div
-              className={`p-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
-                liveAiLatest?.cameraViolation
-                  ? "bg-red-600/30 border-red-400 text-red-100"
-                  : liveAiLatest?.clearScreenDetected
-                  ? "bg-emerald-600/25 border-emerald-400 text-emerald-100"
-                  : liveAiLatest && !liveAiLatest.inAcademy
-                  ? "bg-amber-500/25 border-amber-400 text-amber-100"
-                  : "bg-black/40 border-white/10 text-zinc-200"
-              }`}
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <Sparkles className="w-3.5 h-3.5 text-[#ff1155] shrink-0" />
-                <span className="truncate font-bold">
-                  {liveAiLatest
-                    ? liveAiLatest.cameraViolation
-                      ? `⚠️ 外部視点検知！車内/リーンアウトに戻してください (${liveAiLatest.timestampLabel})`
-                      : liveAiLatest.clearScreenDetected
-                      ? "✅ クリア画面を検知しました！「試験終了＆自動提出」を押してください"
-                      : !liveAiLatest.inAcademy
-                      ? "⚠️ ドライビングアカデミー画面が確認できません（5.最終試験を開いてください）"
-                      : `AI監視正常: ${liveAiLatest.shortMessage}`
-                    : "AIリアルタイム監視待機中（走行開始後・数秒おきに自動チェック）"}
-                </span>
+            {/* Hybrid Layer 1: Live AI Monitor Strip & Dual-Scenario Progress */}
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                {(
+                  [
+                    { key: "part1", label: "最終試験 (その 1)" },
+                    { key: "part2", label: "最終試験 (その 2)" },
+                  ] as const
+                ).map((item) => {
+                  const st = livePartStatus[item.key];
+                  return (
+                    <div
+                      key={item.key}
+                      className={`px-2 py-1 rounded-md border flex items-center justify-between font-bold ${
+                        st === "cleared"
+                          ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200"
+                          : st === "active"
+                          ? "bg-sky-500/20 border-sky-400/50 text-sky-200"
+                          : "bg-black/35 border-white/10 text-zinc-400"
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                      <span>
+                        {st === "cleared"
+                          ? "✅ クリア検知"
+                          : st === "active"
+                          ? "▶ 受講中"
+                          : "待機中"}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
-                {liveAiViolationCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
-                    警告 {liveAiViolationCount}
+
+              <div
+                className={`p-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                  liveAiLatest?.cameraViolation
+                    ? "bg-red-600/30 border-red-400 text-red-100"
+                    : liveAiLatest?.clearScreenDetected
+                    ? "bg-emerald-600/25 border-emerald-400 text-emerald-100"
+                    : liveAiLatest && !liveAiLatest.inAcademy
+                    ? "bg-amber-500/25 border-amber-400 text-amber-100"
+                    : "bg-black/40 border-white/10 text-zinc-200"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Sparkles className="w-3.5 h-3.5 text-[#ff1155] shrink-0" />
+                  <span className="truncate font-bold">
+                    {liveAiLatest
+                      ? liveAiLatest.cameraViolation
+                        ? `⚠️ 外部視点検知！車内/リーンアウトに戻してください (${liveAiLatest.timestampLabel})`
+                        : livePartStatus.part1 === "cleared" && livePartStatus.part2 === "cleared"
+                        ? "✅ 最終試験 (その 1・その 2) 両方のクリアを検知！「試験終了＆自動提出」を押してください"
+                        : liveAiLatest.clearScreenDetected
+                        ? liveAiLatest.detectedScenario === "part1"
+                          ? "✅ 最終試験 (その 1) クリア検知！録画を止めずに続けて「最終試験 (その 2)」へ進んでください"
+                          : liveAiLatest.detectedScenario === "part2"
+                          ? "✅ 最終試験 (その 2) クリア検知！「その 1」も完了済みなら「試験終了＆自動提出」を押してください"
+                          : "✅ クリア画面を検知しました（その 1・その 2 両方完了後に提出してください）"
+                        : !liveAiLatest.inAcademy
+                        ? "⚠️ ドライビングアカデミー画面が確認できません（チャプター5 最終試験 その1・その2 を開いてください）"
+                        : `AI監視正常: ${liveAiLatest.shortMessage}`
+                      : "AIリアルタイム監視待機中（走行開始後・数秒おきに自動チェック）"}
                   </span>
-                )}
-                {liveAiLatest && (
-                  <span className="px-1.5 py-0.5 rounded bg-white/10 text-zinc-300">
-                    {liveAiLatest.modelUsed}
-                  </span>
-                )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
+                  {liveAiViolationCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
+                      警告 {liveAiViolationCount}
+                    </span>
+                  )}
+                  {liveAiLatest && (
+                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-zinc-300">
+                      {liveAiLatest.modelUsed}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1296,7 +1355,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
             </div>
 
             <div className="p-2 rounded-lg bg-white/5 border border-white/10 text-[11px] text-zinc-300 leading-relaxed">
-              課題は <strong>「トラック運転の基本 - 5. 最終試験」</strong> です。
+              課題は <strong>「トラック運転の基本 - チャプター 5 最終試験（その 1・その 2 の両方）」</strong> です。
+              録画を止めずに <strong>その 1 → その 2 の両方</strong> をクリアしてから提出してください。
               <strong>運転中はインテリア／リーンアウト視点のみ</strong>（完全静止時のみ全視点可）。
               開始後の選択画面で <strong>ETS2 ウィンドウ</strong> を選択してください。
             </div>
