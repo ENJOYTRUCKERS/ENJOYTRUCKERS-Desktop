@@ -58,36 +58,26 @@ pub fn find_ets2_process() -> Option<(u32, String)> {
 }
 
 #[cfg(target_os = "windows")]
-mod win_impl {
+pub(crate) mod win_impl {
     use super::{GameAudioManager, GameAudioPcmChunk};
     use base64::{engine::general_purpose::STANDARD as b64, Engine as _};
     use std::collections::VecDeque;
-    use std::sync::atomic::Ordering;
-    use std::sync::{mpsc, Arc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
     use tauri::{AppHandle, Emitter};
     use wasapi::{initialize_mta, AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
-    pub fn spawn_process_loopback(
-        app: AppHandle,
-        mgr: &GameAudioManager,
+    const MAX_PCM_BUFFER_BYTES: usize = 48_000 * 4 * 2; // 2 seconds @ 48kHz stereo 16-bit
+
+    fn spawn_loopback_worker<F>(
+        running: Arc<AtomicBool>,
         pid: u32,
-        process_name: String,
-    ) -> Result<(), String> {
-        // Stop any existing capture thread and wait briefly
-        mgr.running.store(false, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(60));
-
-        let running = Arc::clone(&mgr.running);
-        running.store(true, Ordering::SeqCst);
-
-        if let Ok(mut g) = mgr.target_pid.lock() {
-            *g = Some(pid);
-        }
-        if let Ok(mut g) = mgr.target_process_name.lock() {
-            *g = Some(process_name);
-        }
-
+        mut on_pcm: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&[u8]) + Send + 'static,
+    {
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
         let running_thread = Arc::clone(&running);
 
@@ -111,7 +101,9 @@ mod win_impl {
                 autoconvert: true,
                 buffer_duration_hns: 200_000,
             };
-            if let Err(e) = audio_client.initialize_client(&desired_format, &Direction::Capture, &mode) {
+            if let Err(e) =
+                audio_client.initialize_client(&desired_format, &Direction::Capture, &mode)
+            {
                 running_thread.store(false, Ordering::SeqCst);
                 let _ = init_tx.send(Err(format!(
                     "WASAPI 音声クライアント初期化失敗: {:?}",
@@ -133,7 +125,10 @@ mod win_impl {
                 Ok(c) => c,
                 Err(e) => {
                     running_thread.store(false, Ordering::SeqCst);
-                    let _ = init_tx.send(Err(format!("WASAPI キャプチャクライアント取得失敗: {:?}", e)));
+                    let _ = init_tx.send(Err(format!(
+                        "WASAPI キャプチャクライアント取得失敗: {:?}",
+                        e
+                    )));
                     return;
                 }
             };
@@ -147,8 +142,6 @@ mod win_impl {
             let _ = init_tx.send(Ok(()));
 
             let block_align = desired_format.get_blockalign() as usize; // 4 bytes (2ch * 16-bit)
-            let chunk_bytes: usize = 7680; // 40ms @ 48kHz stereo 16-bit
-            let mut queue: VecDeque<u8> = VecDeque::with_capacity(chunk_bytes * 2);
 
             while running_thread.load(Ordering::SeqCst) {
                 let _ = event_handle.wait_for_event(100);
@@ -164,7 +157,7 @@ mod win_impl {
                                 Ok((read_frames, _info)) => {
                                     let valid_bytes = (read_frames as usize) * block_align;
                                     if valid_bytes > 0 {
-                                        queue.extend(&tmp[..valid_bytes]);
+                                        on_pcm(&tmp[..valid_bytes]);
                                     } else {
                                         break;
                                     }
@@ -175,24 +168,6 @@ mod win_impl {
                         _ => break,
                     }
                 }
-
-                while queue.len() >= chunk_bytes {
-                    let mut out = Vec::with_capacity(chunk_bytes);
-                    for _ in 0..chunk_bytes {
-                        if let Some(b) = queue.pop_front() {
-                            out.push(b);
-                        }
-                    }
-                    let encoded = b64.encode(&out);
-                    let _ = app.emit(
-                        "academy_game_audio_pcm",
-                        GameAudioPcmChunk {
-                            sample_rate: 48000,
-                            channels: 2,
-                            pcm16_base64: encoded,
-                        },
-                    );
-                }
             }
 
             let _ = audio_client.stop_stream();
@@ -202,10 +177,73 @@ mod win_impl {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err_msg)) => Err(err_msg),
             Err(_) => {
-                mgr.running.store(false, Ordering::SeqCst);
+                running.store(false, Ordering::SeqCst);
                 Err("ゲーム音声キャプチャの初期化がタイムアウトしました。".to_string())
             }
         }
+    }
+
+    pub fn spawn_process_loopback(
+        app: AppHandle,
+        mgr: &GameAudioManager,
+        pid: u32,
+        process_name: String,
+    ) -> Result<(), String> {
+        // Stop any existing capture thread and wait briefly
+        mgr.running.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+
+        let running = Arc::clone(&mgr.running);
+        running.store(true, Ordering::SeqCst);
+
+        if let Ok(mut g) = mgr.target_pid.lock() {
+            *g = Some(pid);
+        }
+        if let Ok(mut g) = mgr.target_process_name.lock() {
+            *g = Some(process_name);
+        }
+
+        let chunk_bytes: usize = 7680; // 40ms @ 48kHz stereo 16-bit
+        let mut queue: VecDeque<u8> = VecDeque::with_capacity(chunk_bytes * 2);
+
+        spawn_loopback_worker(running, pid, move |pcm| {
+            queue.extend(pcm);
+            while queue.len() >= chunk_bytes {
+                let mut out = Vec::with_capacity(chunk_bytes);
+                for _ in 0..chunk_bytes {
+                    if let Some(b) = queue.pop_front() {
+                        out.push(b);
+                    }
+                }
+                let encoded = b64.encode(&out);
+                let _ = app.emit(
+                    "academy_game_audio_pcm",
+                    GameAudioPcmChunk {
+                        sample_rate: 48000,
+                        channels: 2,
+                        pcm16_base64: encoded,
+                    },
+                );
+            }
+        })
+    }
+
+    /// ネイティブ WGC エンコーダ向けに生 PCM (48kHz / 2ch / 16-bit) を共有バッファへ格納する
+    pub fn spawn_process_loopback_to_buffer(
+        running: Arc<AtomicBool>,
+        pcm_queue: Arc<Mutex<VecDeque<u8>>>,
+        pid: u32,
+    ) -> Result<(), String> {
+        running.store(true, Ordering::SeqCst);
+        spawn_loopback_worker(running, pid, move |pcm| {
+            if let Ok(mut q) = pcm_queue.lock() {
+                q.extend(pcm);
+                if q.len() > MAX_PCM_BUFFER_BYTES {
+                    let excess = q.len() - MAX_PCM_BUFFER_BYTES;
+                    q.drain(..excess);
+                }
+            }
+        })
     }
 }
 

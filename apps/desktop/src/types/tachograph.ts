@@ -480,3 +480,27 @@ export interface GameAudioPcmChunk {
   channels: number;
   pcm16Base64: string;
 }
+
+export interface Ets2WindowProbe {
+  found: boolean;
+  pid: number | null;
+  processName: string | null;
+  title: string | null;
+  width: number;
+  height: number;
+  nativeSupported: boolean;
+}
+
+export interface NativeRecordingInfo {
+  examId: string;
+  pid: number;
+  processName: string;
+  windowTitle: string;
+  width: number;
+  height: number;
+  fps: number;
+  mimeType: string;
+  ext: string;
+  hasAudio: boolean;
+  outputPath: string;
+}

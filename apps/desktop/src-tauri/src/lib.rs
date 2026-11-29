@@ -3,6 +3,7 @@ pub mod city_extractor;
 pub mod companion_server;
 pub mod dashcam;
 pub mod game_audio;
+pub mod native_capture;
 pub mod overlay;
 pub mod plugin_manager;
 pub mod recorder;
@@ -538,6 +539,7 @@ pub fn run() {
         .manage(overlay_manager)
         .manage(companion_manager)
         .manage(game_audio::GameAudioManager::default())
+        .manage(native_capture::NativeCaptureManager::default())
         .setup(move |app| {
             let args: Vec<String> = std::env::args().collect();
             if args.contains(&"--minimized".to_string()) {
@@ -1094,6 +1096,10 @@ pub fn run() {
             academy_exam::detect_recording_profile,
             game_audio::start_game_audio_capture,
             game_audio::stop_game_audio_capture,
+            native_capture::probe_ets2_window,
+            native_capture::start_native_academy_recording,
+            native_capture::capture_native_academy_frame,
+            native_capture::stop_native_academy_recording,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

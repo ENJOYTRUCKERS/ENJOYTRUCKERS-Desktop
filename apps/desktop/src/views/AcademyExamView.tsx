@@ -25,8 +25,10 @@ import type {
   AcademyEnvironmentReport,
   AcademyExamStatusResponse,
   AcademyLiveStats,
+  Ets2WindowProbe,
   GameAudioCaptureInfo,
   GameAudioPcmChunk,
+  NativeRecordingInfo,
   OverlayState,
   RecordingQualityPreset,
   SystemRecordingProfile,
@@ -71,6 +73,7 @@ interface LiveAiEvent {
   modelUsed: string;
   inAcademy: boolean;
   scenarioLikelyFinalExam: boolean;
+  detectedScenario?: "part1" | "part2" | "other" | "unknown";
   cameraType: "interior" | "lean_out" | "exterior" | "menu" | "unknown";
   cameraViolation: boolean;
   clearScreenDetected: boolean;
@@ -78,6 +81,8 @@ interface LiveAiEvent {
   isMovingNow: boolean;
   speedKmh: number;
 }
+
+type ScenarioPartProgress = "pending" | "active" | "cleared";
 
 type ExamStep = "ready" | "recording" | "uploading" | "done" | "error";
 
@@ -138,6 +143,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     useState<string>("standard_720p30");
   const [portalStatus, setPortalStatus] =
     useState<AcademyExamStatusResponse | null>(null);
+  const [windowProbe, setWindowProbe] = useState<Ets2WindowProbe | null>(null);
+  const [nativeFallbackNotice, setNativeFallbackNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Active recording session state
@@ -146,6 +153,10 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
   const [liveStats, setLiveStats] = useState<AcademyLiveStats | null>(null);
   const [liveAiLatest, setLiveAiLatest] = useState<LiveAiEvent | null>(null);
   const [liveAiViolationCount, setLiveAiViolationCount] = useState<number>(0);
+  const [livePartStatus, setLivePartStatus] = useState<{
+    part1: ScenarioPartProgress;
+    part2: ScenarioPartProgress;
+  }>({ part1: "pending", part2: "pending" });
   const [capturedGameProc, setCapturedGameProc] = useState<string>("");
   const [uploadProgress, setUploadProgress] =
     useState<UploadProgressPayload | null>(null);
@@ -158,7 +169,9 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     completePayloadJson: string;
   } | null>(null);
 
+  const captureModeRef = useRef<"native_wgc" | "display_media">("display_media");
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const finishRef = useRef<() => Promise<void>>(async () => {});
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const captureVideoRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -210,12 +223,25 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     setLoadingStatus(true);
     setErrorMsg(null);
     try {
-      const [env, profile] = await Promise.all([
+      const [env, profile, probe] = await Promise.all([
         invoke<AcademyEnvironmentReport>("inspect_academy_environment"),
         invoke<SystemRecordingProfile>("detect_recording_profile"),
+        invoke<Ets2WindowProbe>("probe_ets2_window").catch(
+          () =>
+            ({
+              found: false,
+              pid: null,
+              processName: null,
+              title: null,
+              width: 0,
+              height: 0,
+              nativeSupported: false,
+            }) as Ets2WindowProbe
+        ),
       ]);
       setEnvReport(env);
       setRecordingProfile(profile);
+      setWindowProbe(probe);
       setSelectedPresetId((prev) =>
         prev === "standard_720p30" || !profile.presets.some((p) => p.id === prev)
           ? profile.recommendedPresetId
@@ -280,12 +306,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
     const timer = setInterval(() => {
       if (liveCheckBusyRef.current) return;
-      if (liveAiEventsRef.current.length >= 60) return;
-
-      const vid = captureVideoRef.current;
-      if (!vid || vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) {
-        return;
-      }
+      if (liveAiEventsRef.current.length >= 150) return;
 
       const nowMs = Date.now();
       const elapsedSec = Math.max(0, Math.round((nowMs - recordingStartMsRef.current) / 1000));
@@ -293,7 +314,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       const motion = latestMotionRef.current;
 
       const isInitialCheck = liveAiEventsRef.current.length === 0 && elapsedSec >= 3;
-      const isMovingCheck = motion.isMovingNow && sinceLastMs >= 6000;
+      const isMovingCheck = motion.isMovingNow && sinceLastMs >= 8000;
       const isStationaryAfterMove = !motion.isMovingNow && hadMovedForLiveRef.current && sinceLastMs >= 8000;
       const isHeartbeatCheck = sinceLastMs >= 20000;
 
@@ -301,56 +322,93 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         return;
       }
 
-      let canvas = captureCanvasRef.current;
-      if (!canvas) {
-        canvas = document.createElement("canvas");
-        canvas.width = 640;
-        canvas.height = 360;
-        captureCanvasRef.current = canvas;
-      }
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-
-      ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-      const imageBase64 = canvas.toDataURL("image/jpeg", 0.65);
-
       liveCheckBusyRef.current = true;
       lastLiveCheckMsRef.current = nowMs;
 
-      fetch(`${portalUrl}/api/desktop/academy-exam/${activeExamId}/live-check`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${telemetryToken}`,
-        },
-        body: JSON.stringify({
-          imageBase64,
-          mimeType: "image/jpeg",
-          elapsedSec,
-          isMovingNow: motion.isMovingNow,
-          speedKmh: motion.speedKmh,
-          gear: motion.gear,
-        }),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
+      void (async () => {
+        try {
+          let imageBase64 = "";
+          if (captureModeRef.current === "native_wgc") {
+            imageBase64 = await invoke<string>("capture_native_academy_frame");
+          } else {
+            const vid = captureVideoRef.current;
+            if (!vid || vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) {
+              return;
+            }
+            let canvas = captureCanvasRef.current;
+            if (!canvas) {
+              canvas = document.createElement("canvas");
+              canvas.width = 640;
+              canvas.height = 360;
+              captureCanvasRef.current = canvas;
+            }
+            const ctx = canvas.getContext("2d");
+            if (!ctx) return;
+
+            ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+            imageBase64 = canvas.toDataURL("image/jpeg", 0.65);
+          }
+
+          if (!imageBase64) return;
+
+          const r = await fetch(`${portalUrl}/api/desktop/academy-exam/${activeExamId}/live-check`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${telemetryToken}`,
+            },
+            body: JSON.stringify({
+              imageBase64,
+              mimeType: "image/jpeg",
+              elapsedSec,
+              isMovingNow: motion.isMovingNow,
+              speedKmh: motion.speedKmh,
+              gear: motion.gear,
+            }),
+          });
+          if (!r.ok) return;
+          const data = await r.json();
           if (data?.success && data?.event) {
             const ev = data.event as LiveAiEvent;
             liveAiEventsRef.current = [...liveAiEventsRef.current, ev];
             setLiveAiLatest(ev);
+            if (ev.detectedScenario === "part1" || ev.detectedScenario === "part2") {
+              const key = ev.detectedScenario;
+              setLivePartStatus((prev) => ({
+                ...prev,
+                [key]: ev.clearScreenDetected
+                  ? "cleared"
+                  : prev[key] === "cleared"
+                  ? "cleared"
+                  : "active",
+              }));
+            }
             if (ev.cameraViolation) {
               setLiveAiViolationCount((c) => c + 1);
             }
           }
-        })
-        .catch(() => {})
-        .finally(() => {
+        } catch {
+          // ignore live check transient failures
+        } finally {
           liveCheckBusyRef.current = false;
-        });
+        }
+      })();
     }, 1500);
 
     return () => clearInterval(timer);
   }, [step, activeExamId, portalUrl, telemetryToken]);
+
+  useEffect(() => {
+    if (step !== "recording") return;
+    const unlistenPromise = listen("academy_native_capture_closed", () => {
+      if (captureModeRef.current === "native_wgc") {
+        void finishRef.current();
+      }
+    });
+    return () => {
+      unlistenPromise.then((u) => u()).catch(() => {});
+    };
+  }, [step]);
 
   // Listen to upload progress from Rust
   useEffect(() => {
@@ -423,20 +481,49 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     }
   };
 
+  const abortStartedExamSilently = async (examId: string, reason: string) => {
+    try {
+      await fetch(`${portalUrl}/api/desktop/academy-exam/${examId}/abort`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${telemetryToken}`,
+        },
+        body: JSON.stringify({ durationSec: 0, reason }),
+      });
+    } catch {
+      // ignore
+    }
+  };
+
   const handleStartExam = async () => {
     if (!telemetryToken) {
       setErrorMsg("認証トークンがありません。");
       return;
     }
     setErrorMsg(null);
+    setNativeFallbackNotice(null);
 
     try {
-      const [freshEnv, freshProfile] = await Promise.all([
+      const [freshEnv, freshProfile, freshProbe] = await Promise.all([
         invoke<AcademyEnvironmentReport>("inspect_academy_environment"),
         invoke<SystemRecordingProfile>("detect_recording_profile"),
+        invoke<Ets2WindowProbe>("probe_ets2_window").catch(
+          () =>
+            ({
+              found: false,
+              pid: null,
+              processName: null,
+              title: null,
+              width: 0,
+              height: 0,
+              nativeSupported: false,
+            }) as Ets2WindowProbe
+        ),
       ]);
       setEnvReport(freshEnv);
       setRecordingProfile(freshProfile);
+      setWindowProbe(freshProbe);
 
       if (!isTestMode && !freshEnv.modsClean) {
         setErrorMsg(
@@ -452,7 +539,114 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         return;
       }
 
-      // 1. Start Windows WASAPI per-process loopback for ETS2 ONLY (never mic / never other desktop audio)
+      const prereqVerified =
+        freshEnv.prereqBooksVerifiedLocal ||
+        (portalStatus?.steamAcademy1CompletedCount ?? 0) >= 4;
+      const prereqSource = freshEnv.prereqBooksVerifiedLocal
+        ? "sii_local"
+        : (portalStatus?.steamAcademy1CompletedCount ?? 0) >= 4
+        ? "steam_achievements"
+        : "unverified";
+
+      // 案1優先: Windows Graphics Capture + Media Foundation による ETS2 ウィンドウ自動捕捉（ダイアログ不要）
+      if (freshProbe.nativeSupported && freshProbe.found) {
+        const initWidth = freshProbe.width || activePreset.width;
+        const initHeight = freshProbe.height || activePreset.height;
+
+        const startRes = await fetch(
+          `${portalUrl}/api/desktop/academy-exam/start`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${telemetryToken}`,
+            },
+            body: JSON.stringify({
+              testMode: Boolean(isTestMode),
+              modsClean: freshEnv.modsClean,
+              activeModsCount: freshEnv.activeModsCount,
+              activeMods: freshEnv.activeMods,
+              prereqBooksVerified: prereqVerified,
+              prereqSource,
+              siiBeforeHash: freshEnv.siiHash,
+              siiBeforeMtime: freshEnv.siiMtime,
+              videoHasAudio: true,
+              videoWidth: initWidth,
+              videoHeight: initHeight,
+            }),
+          }
+        );
+
+        const startData = await startRes.json();
+        if (!startRes.ok || !startData?.submissionId) {
+          setErrorMsg(startData?.error || "試験セッションの開始に失敗しました。");
+          return;
+        }
+
+        const examId: string = startData.submissionId;
+        const examCode: string = startData.examCode;
+
+        try {
+          const nativeInfo = await invoke<NativeRecordingInfo>(
+            "start_native_academy_recording",
+            {
+              examId,
+              fps: activePreset.fps,
+              videoBitrateBps: activePreset.videoBitrateBps,
+            }
+          );
+
+          captureModeRef.current = "native_wgc";
+          setCapturedGameProc(nativeInfo.processName || freshProbe.processName || "eurotrucks2.exe");
+          recordingDimsRef.current = {
+            width: nativeInfo.width,
+            height: nativeInfo.height,
+            hasAudio: true,
+            mimeType: "video/mp4",
+            ext: "mp4",
+          };
+          setActiveExamId(examId);
+          setActiveExamCode(examCode);
+
+          await invoke("start_academy_exam_telemetry", { examId });
+
+          liveAiEventsRef.current = [];
+          setLiveAiLatest(null);
+          setLiveAiViolationCount(0);
+          setLivePartStatus({ part1: "pending", part2: "pending" });
+          lastLiveCheckMsRef.current = 0;
+          hadMovedForLiveRef.current = false;
+          recordingStartMsRef.current = Date.now();
+          setStep("recording");
+
+          try {
+            const nextOv = await invoke<OverlayState>("set_overlay_mode", {
+              enabled: true,
+              clickThrough: false,
+              alwaysOnTop: true,
+              opacity: 0.9,
+            });
+            onOverlayChange?.(nextOv);
+          } catch {
+            // ignore
+          }
+          return;
+        } catch (nativeErr: any) {
+          await abortStartedExamSilently(
+            examId,
+            "自動捕捉起動失敗のためフォールバック切替"
+          );
+          setNativeFallbackNotice(
+            `ETS2 自動捕捉が利用できなかったため画面選択へ切り替えました（排他フルスクリーンの場合はボーダーレス設定をおすすめします）: ${
+              nativeErr?.message || String(nativeErr)
+            }`
+          );
+        }
+      }
+
+      // フォールバック: WASAPI Loopback + getDisplayMedia（手動選択時は ETS2 以外の誤選択をチェック）
+      captureModeRef.current = "display_media";
+
       const audioInfo = await invoke<GameAudioCaptureInfo>(
         "start_game_audio_capture"
       );
@@ -495,8 +689,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       );
       pcmUnlistenRef.current = unlistenPcm;
 
-      // 2. Request video ONLY (audio: false strictly enforced so desktop/mic audio is NEVER captured)
-      // Note: W3C Screen Capture API forbids `min` / `exact` in getDisplayMedia; validate resolution after capture.
+      // Request video ONLY (audio: false strictly enforced so desktop/mic audio is NEVER captured)
       let displayStream: MediaStream;
       try {
         displayStream = await navigator.mediaDevices.getDisplayMedia({
@@ -519,6 +712,21 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       }
 
       const videoTrack = displayStream.getVideoTracks()[0];
+      const trackLabel = String(videoTrack?.label || "");
+      const looksHumanOtherApp =
+        Boolean(trackLabel) &&
+        !trackLabel.startsWith("window:") &&
+        !trackLabel.startsWith("screen:") &&
+        !/euro truck simulator|american truck simulator/i.test(trackLabel);
+      if (!isTestMode && looksHumanOtherApp) {
+        displayStream.getTracks().forEach((t) => t.stop());
+        await cleanupAudioAndTracks();
+        setErrorMsg(
+          `選択された画面「${trackLabel}」は ETS2 ではありません。Euro Truck Simulator 2 ウィンドウを選択してください。`
+        );
+        return;
+      }
+
       const settings = videoTrack?.getSettings?.() || {};
       const width = Number(settings.width) || activePreset.width;
       const height = Number(settings.height) || activePreset.height;
@@ -536,16 +744,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         return;
       }
 
-      const prereqVerified =
-        freshEnv.prereqBooksVerifiedLocal ||
-        (portalStatus?.steamAcademy1CompletedCount ?? 0) >= 4;
-      const prereqSource = freshEnv.prereqBooksVerifiedLocal
-        ? "sii_local"
-        : (portalStatus?.steamAcademy1CompletedCount ?? 0) >= 4
-        ? "steam_achievements"
-        : "unverified";
-
-      // 3. Register submission on portal
+      // Register submission on portal
       const startRes = await fetch(
         `${portalUrl}/api/desktop/academy-exam/start`,
         {
@@ -631,7 +830,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       if (videoTrack) {
         videoTrack.onended = () => {
           if (mediaRecorderRef.current?.state === "recording") {
-            void handleFinishAndSubmit();
+            void finishRef.current();
           }
         };
       }
@@ -648,6 +847,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       liveAiEventsRef.current = [];
       setLiveAiLatest(null);
       setLiveAiViolationCount(0);
+      setLivePartStatus({ part1: "pending", part2: "pending" });
       lastLiveCheckMsRef.current = 0;
       hadMovedForLiveRef.current = false;
       mediaRecorderRef.current = recorder;
@@ -709,19 +909,24 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     setErrorMsg(null);
 
     try {
-      const rec = mediaRecorderRef.current;
-      if (rec && rec.state !== "inactive") {
-        await new Promise<void>((resolve) => {
-          const prevOnStop = rec.onstop;
-          rec.onstop = (ev) => {
-            if (typeof prevOnStop === "function") prevOnStop.call(rec, ev);
-            resolve();
-          };
-          rec.stop();
-        });
+      if (captureModeRef.current === "native_wgc") {
+        await invoke("stop_native_academy_recording", { examId: activeExamId });
+      } else {
+        const rec = mediaRecorderRef.current;
+        if (rec && rec.state !== "inactive") {
+          await new Promise<void>((resolve) => {
+            const prevOnStop = rec.onstop;
+            rec.onstop = (ev) => {
+              if (typeof prevOnStop === "function") prevOnStop.call(rec, ev);
+              resolve();
+            };
+            rec.stop();
+          });
+        }
+        await cleanupAudioAndTracks();
+        await writeChainRef.current;
+        await invoke("academy_video_finalize", { examId: activeExamId });
       }
-      await cleanupAudioAndTracks();
-      await writeChainRef.current;
       await restoreOverlay();
 
       const telResult = await invoke<TelemetryStopResult>(
@@ -731,8 +936,6 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         "inspect_academy_environment"
       );
       setEnvReport(afterEnv);
-
-      await invoke("academy_video_finalize", { examId: activeExamId });
 
       const durationSec = Math.max(
         1,
@@ -790,6 +993,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     }
   };
 
+  finishRef.current = handleFinishAndSubmit;
+
   const handleAbortExam = async () => {
     if (!activeExamId) return;
     if (!window.confirm("受験を中止しますか？（15秒未満の場合は回数を消費しません）")) {
@@ -797,12 +1002,18 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     }
 
     try {
-      const rec = mediaRecorderRef.current;
-      if (rec && rec.state !== "inactive") {
-        rec.stop();
+      if (captureModeRef.current === "native_wgc") {
+        await invoke("stop_native_academy_recording", {
+          examId: activeExamId,
+        }).catch(() => {});
+      } else {
+        const rec = mediaRecorderRef.current;
+        if (rec && rec.state !== "inactive") {
+          rec.stop();
+        }
+        await cleanupAudioAndTracks();
+        await writeChainRef.current;
       }
-      await cleanupAudioAndTracks();
-      await writeChainRef.current;
       await invoke("stop_academy_exam_telemetry").catch(() => {});
       await invoke("academy_cleanup_local_video", { examId: activeExamId }).catch(
         () => {}
@@ -1003,43 +1214,83 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               </div>
             </div>
 
-            {/* Hybrid Layer 1: Live AI Monitor Strip */}
-            <div
-              className={`p-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
-                liveAiLatest?.cameraViolation
-                  ? "bg-red-600/30 border-red-400 text-red-100"
-                  : liveAiLatest?.clearScreenDetected
-                  ? "bg-emerald-600/25 border-emerald-400 text-emerald-100"
-                  : liveAiLatest && !liveAiLatest.inAcademy
-                  ? "bg-amber-500/25 border-amber-400 text-amber-100"
-                  : "bg-black/40 border-white/10 text-zinc-200"
-              }`}
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <Sparkles className="w-3.5 h-3.5 text-[#ff1155] shrink-0" />
-                <span className="truncate font-bold">
-                  {liveAiLatest
-                    ? liveAiLatest.cameraViolation
-                      ? `⚠️ 外部視点検知！車内/リーンアウトに戻してください (${liveAiLatest.timestampLabel})`
-                      : liveAiLatest.clearScreenDetected
-                      ? "✅ クリア画面を検知しました！「試験終了＆自動提出」を押してください"
-                      : !liveAiLatest.inAcademy
-                      ? "⚠️ ドライビングアカデミー画面が確認できません（5.最終試験を開いてください）"
-                      : `AI監視正常: ${liveAiLatest.shortMessage}`
-                    : "AIリアルタイム監視待機中（走行開始後・数秒おきに自動チェック）"}
-                </span>
+            {/* Hybrid Layer 1: Live AI Monitor Strip & Dual-Scenario Progress */}
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                {(
+                  [
+                    { key: "part1", label: "最終試験 (その 1)" },
+                    { key: "part2", label: "最終試験 (その 2)" },
+                  ] as const
+                ).map((item) => {
+                  const st = livePartStatus[item.key];
+                  return (
+                    <div
+                      key={item.key}
+                      className={`px-2 py-1 rounded-md border flex items-center justify-between font-bold ${
+                        st === "cleared"
+                          ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200"
+                          : st === "active"
+                          ? "bg-sky-500/20 border-sky-400/50 text-sky-200"
+                          : "bg-black/35 border-white/10 text-zinc-400"
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                      <span>
+                        {st === "cleared"
+                          ? "✅ クリア検知"
+                          : st === "active"
+                          ? "▶ 受講中"
+                          : "待機中"}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
-                {liveAiViolationCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
-                    警告 {liveAiViolationCount}
+
+              <div
+                className={`p-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                  liveAiLatest?.cameraViolation
+                    ? "bg-red-600/30 border-red-400 text-red-100"
+                    : liveAiLatest?.clearScreenDetected
+                    ? "bg-emerald-600/25 border-emerald-400 text-emerald-100"
+                    : liveAiLatest && !liveAiLatest.inAcademy
+                    ? "bg-amber-500/25 border-amber-400 text-amber-100"
+                    : "bg-black/40 border-white/10 text-zinc-200"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Sparkles className="w-3.5 h-3.5 text-[#ff1155] shrink-0" />
+                  <span className="truncate font-bold">
+                    {liveAiLatest
+                      ? liveAiLatest.cameraViolation
+                        ? `⚠️ 外部視点検知！車内/リーンアウトに戻してください (${liveAiLatest.timestampLabel})`
+                        : livePartStatus.part1 === "cleared" && livePartStatus.part2 === "cleared"
+                        ? "✅ 最終試験 (その 1・その 2) 両方のクリアを検知！「試験終了＆自動提出」を押してください"
+                        : liveAiLatest.clearScreenDetected
+                        ? liveAiLatest.detectedScenario === "part1"
+                          ? "✅ 最終試験 (その 1) クリア検知！録画を止めずに続けて「最終試験 (その 2)」へ進んでください"
+                          : liveAiLatest.detectedScenario === "part2"
+                          ? "✅ 最終試験 (その 2) クリア検知！「その 1」も完了済みなら「試験終了＆自動提出」を押してください"
+                          : "✅ クリア画面を検知しました（その 1・その 2 両方完了後に提出してください）"
+                        : !liveAiLatest.inAcademy
+                        ? "⚠️ ドライビングアカデミー画面が確認できません（チャプター5 最終試験 その1・その2 を開いてください）"
+                        : `AI監視正常: ${liveAiLatest.shortMessage}`
+                      : "AIリアルタイム監視待機中（走行開始後・数秒おきに自動チェック）"}
                   </span>
-                )}
-                {liveAiLatest && (
-                  <span className="px-1.5 py-0.5 rounded bg-white/10 text-zinc-300">
-                    {liveAiLatest.modelUsed}
-                  </span>
-                )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
+                  {liveAiViolationCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
+                      警告 {liveAiViolationCount}
+                    </span>
+                  )}
+                  {liveAiLatest && (
+                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-zinc-300">
+                      {liveAiLatest.modelUsed}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1212,19 +1463,31 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
                     : "bg-red-500/10 border-red-500/30"
                 }`}
               >
-                <div className="text-[10px] text-zinc-400">ゲーム起動・音声限定捕捉</div>
+                <div className="text-[10px] text-zinc-400 flex items-center justify-between gap-1">
+                  <span>ゲーム起動・音声・自動捕捉</span>
+                  {windowProbe?.nativeSupported && windowProbe.found && (
+                    <span className="px-1 rounded bg-emerald-500/20 text-emerald-300 font-bold text-[9px]">
+                      自動捕捉対応
+                    </span>
+                  )}
+                </div>
                 <div className="font-bold mt-0.5 flex items-center gap-1">
                   {gameRunning ? (
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                   ) : (
                     <XCircle className="w-3.5 h-3.5 text-red-400" />
                   )}
-                  <span>
+                  <span className="truncate">
                     {gameRunning
                       ? `${recordingProfile?.gameProcessName} (PID:${recordingProfile?.gamePid}) ${isGameConnected ? "接続済" : ""}`
                       : "ETS2 未起動（起動後「再診断」）"}
                   </span>
                 </div>
+                {windowProbe?.found && windowProbe.width > 0 && (
+                  <div className="text-[10px] text-emerald-300/80 truncate mt-0.5">
+                    ウィンドウ検出: {windowProbe.title} ({windowProbe.width}x{windowProbe.height})
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1295,10 +1558,19 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               </span>
             </div>
 
+            {nativeFallbackNotice && (
+              <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/35 text-[11px] text-amber-200 leading-relaxed">
+                {nativeFallbackNotice}
+              </div>
+            )}
+
             <div className="p-2 rounded-lg bg-white/5 border border-white/10 text-[11px] text-zinc-300 leading-relaxed">
-              課題は <strong>「トラック運転の基本 - 5. 最終試験」</strong> です。
+              課題は <strong>「トラック運転の基本 - チャプター 5 最終試験（その 1・その 2 の両方）」</strong> です。
+              録画を止めずに <strong>その 1 → その 2 の両方</strong> をクリアしてから提出してください。
               <strong>運転中はインテリア／リーンアウト視点のみ</strong>（完全静止時のみ全視点可）。
-              開始後の選択画面で <strong>ETS2 ウィンドウ</strong> を選択してください。
+              {windowProbe?.nativeSupported && windowProbe.found
+                ? " ETS2 ウィンドウとゲーム音声を自動で捕捉します（手動の画面選択は不要です）。"
+                : " 開始後の選択画面で ETS2 ウィンドウを選択してください。"}
             </div>
 
             <button
@@ -1309,7 +1581,9 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
             >
               <Video className="w-4 h-4" />
               <span>
-                ETS2画面を選択して技能試験を開始 ({activePreset.width}x{activePreset.height} {activePreset.fps}fps)
+                {windowProbe?.nativeSupported && windowProbe.found
+                  ? `ETS2を自動捕捉して技能試験を開始 (${activePreset.fps}fps MP4)`
+                  : `ETS2画面を選択して技能試験を開始 (${activePreset.width}x${activePreset.height} ${activePreset.fps}fps)`}
               </span>
             </button>
           </>
