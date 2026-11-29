@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -958,6 +958,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tiny_http",
  "wasapi",
+ "windows 0.62.2",
  "windows-capture",
 ]
 
