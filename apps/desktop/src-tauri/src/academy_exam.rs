@@ -809,7 +809,7 @@ pub fn get_academy_exam_live_stats(state: State<'_, AppState>) -> AcademyLiveSta
         .unwrap_or_default()
 }
 
-fn academy_video_temp_dir(app: &AppHandle) -> PathBuf {
+pub(crate) fn academy_video_temp_dir(app: &AppHandle) -> PathBuf {
     let base = app
         .path()
         .app_data_dir()
@@ -817,7 +817,7 @@ fn academy_video_temp_dir(app: &AppHandle) -> PathBuf {
     base.join("academy_exam_videos")
 }
 
-fn sanitize_exam_id_str(exam_id: &str) -> Result<String, String> {
+pub(crate) fn sanitize_exam_id_str(exam_id: &str) -> Result<String, String> {
     let clean = exam_id.trim();
     if clean.is_empty()
         || clean.len() > 64
