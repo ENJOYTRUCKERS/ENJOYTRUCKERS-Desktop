@@ -372,13 +372,14 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       pcmUnlistenRef.current = unlistenPcm;
 
       // 2. Request video ONLY (audio: false strictly enforced so desktop/mic audio is NEVER captured)
+      // Note: W3C Screen Capture API forbids `min` / `exact` in getDisplayMedia; validate resolution after capture.
       let displayStream: MediaStream;
       try {
         displayStream = await navigator.mediaDevices.getDisplayMedia({
           video: {
-            width: { ideal: activePreset.width, min: 1280 },
-            height: { ideal: activePreset.height, min: 720 },
-            frameRate: { ideal: activePreset.fps, min: 30 },
+            width: { ideal: activePreset.width },
+            height: { ideal: activePreset.height },
+            frameRate: { ideal: activePreset.fps },
             displaySurface: "window",
           },
           audio: false,
@@ -397,6 +398,19 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       const settings = videoTrack?.getSettings?.() || {};
       const width = Number(settings.width) || activePreset.width;
       const height = Number(settings.height) || activePreset.height;
+
+      if (
+        !isTestMode &&
+        ((settings.width && settings.width < 1152) ||
+          (settings.height && settings.height < 640))
+      ) {
+        displayStream.getTracks().forEach((t) => t.stop());
+        await cleanupAudioAndTracks();
+        setErrorMsg(
+          `取得された解像度 (${width}x${height}) が最低要件 (720p) 未満です。ETS2 を 1280x720 以上で表示して再試行してください。`
+        );
+        return;
+      }
 
       const prereqVerified =
         freshEnv.prereqBooksVerifiedLocal ||
