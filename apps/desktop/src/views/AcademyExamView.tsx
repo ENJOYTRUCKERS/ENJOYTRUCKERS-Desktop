@@ -236,6 +236,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               width: 0,
               height: 0,
               nativeSupported: false,
+              hdrEnabled: false,
+              sdrWhiteNits: 80,
             }) as Ets2WindowProbe
         ),
       ]);
@@ -518,6 +520,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               width: 0,
               height: 0,
               nativeSupported: false,
+              hdrEnabled: false,
+              sdrWhiteNits: 80,
             }) as Ets2WindowProbe
         ),
       ]);
@@ -1465,11 +1469,18 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               >
                 <div className="text-[10px] text-zinc-400 flex items-center justify-between gap-1">
                   <span>ゲーム起動・音声・自動捕捉</span>
-                  {windowProbe?.nativeSupported && windowProbe.found && (
-                    <span className="px-1 rounded bg-emerald-500/20 text-emerald-300 font-bold text-[9px]">
-                      自動捕捉対応
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1">
+                    {windowProbe?.hdrEnabled && (
+                      <span className="px-1 rounded bg-sky-500/20 text-sky-300 font-bold text-[9px]">
+                        HDR→SDR自動補正ON ({windowProbe.sdrWhiteNits} nits)
+                      </span>
+                    )}
+                    {windowProbe?.nativeSupported && windowProbe.found && (
+                      <span className="px-1 rounded bg-emerald-500/20 text-emerald-300 font-bold text-[9px]">
+                        自動捕捉対応
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="font-bold mt-0.5 flex items-center gap-1">
                   {gameRunning ? (

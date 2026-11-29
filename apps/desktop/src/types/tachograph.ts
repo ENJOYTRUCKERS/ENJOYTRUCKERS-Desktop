@@ -489,6 +489,8 @@ export interface Ets2WindowProbe {
   width: number;
   height: number;
   nativeSupported: boolean;
+  hdrEnabled: boolean;
+  sdrWhiteNits: number;
 }
 
 export interface NativeRecordingInfo {
@@ -503,4 +505,6 @@ export interface NativeRecordingInfo {
   ext: string;
   hasAudio: boolean;
   outputPath: string;
+  hdrEnabled: boolean;
+  sdrWhiteNits: number;
 }
