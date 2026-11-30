@@ -5,14 +5,20 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
-  CircleDot,
+  Clock,
   Cpu,
+  Eye,
+  Gauge,
   GraduationCap,
   LogOut,
   MicOff,
   MonitorOff,
+  ParkingSquare,
   RefreshCw,
+  RotateCcw,
+  Route,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Square,
   Stethoscope,
@@ -77,20 +83,52 @@ interface LiveAiEvent {
   cameraType: "interior" | "lean_out" | "exterior" | "menu" | "unknown";
   cameraViolation: boolean;
   clearScreenDetected: boolean;
+  scenarioFailedDetected?: boolean;
   shortMessage: string;
   isMovingNow: boolean;
   speedKmh: number;
 }
 
-type ScenarioPartProgress = "pending" | "active" | "cleared";
-
+type ScenarioKey = "part1" | "part2";
 type ExamStep = "ready" | "recording" | "uploading" | "done" | "error";
+
+const STEP_ITEMS: { id: ExamStep; label: string }[] = [
+  { id: "ready", label: "準備" },
+  { id: "recording", label: "試験中" },
+  { id: "uploading", label: "提出" },
+  { id: "done", label: "完了" },
+];
+
+const SCENARIO_DEFS: {
+  key: ScenarioKey;
+  title: string;
+  subtitle: string;
+  goalsLabel: string;
+}[] = [
+  {
+    key: "part1",
+    title: "最終試験 (その 1)",
+    subtitle: "トレーラー接続・道路走行・坂道",
+    goalsLabel: "全8課題",
+  },
+  {
+    key: "part2",
+    title: "最終試験 (その 2)",
+    subtitle: "オフセット・斜め駐車・縦列駐車",
+    goalsLabel: "全9課題",
+  },
+];
 
 function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   const mm = String(Math.floor(s / 60)).padStart(2, "0");
   const ss = String(s % 60).padStart(2, "0");
   return `${mm}:${ss}`;
+}
+
+function formatMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 MB";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function decodePcm16Base64ToFloat32(b64Str: string, channels: number): Float32Array[] {
@@ -134,15 +172,10 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 }) => {
   const [step, setStep] = useState<ExamStep>("ready");
   const [loadingStatus, setLoadingStatus] = useState(false);
-  const [envReport, setEnvReport] = useState<AcademyEnvironmentReport | null>(
-    null
-  );
-  const [recordingProfile, setRecordingProfile] =
-    useState<SystemRecordingProfile | null>(null);
-  const [selectedPresetId, setSelectedPresetId] =
-    useState<string>("standard_720p30");
-  const [portalStatus, setPortalStatus] =
-    useState<AcademyExamStatusResponse | null>(null);
+  const [envReport, setEnvReport] = useState<AcademyEnvironmentReport | null>(null);
+  const [recordingProfile, setRecordingProfile] = useState<SystemRecordingProfile | null>(null);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>("standard_720p30");
+  const [portalStatus, setPortalStatus] = useState<AcademyExamStatusResponse | null>(null);
   const [windowProbe, setWindowProbe] = useState<Ets2WindowProbe | null>(null);
   const [nativeFallbackNotice, setNativeFallbackNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -153,13 +186,12 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
   const [liveStats, setLiveStats] = useState<AcademyLiveStats | null>(null);
   const [liveAiLatest, setLiveAiLatest] = useState<LiveAiEvent | null>(null);
   const [liveAiViolationCount, setLiveAiViolationCount] = useState<number>(0);
-  const [livePartStatus, setLivePartStatus] = useState<{
-    part1: ScenarioPartProgress;
-    part2: ScenarioPartProgress;
-  }>({ part1: "pending", part2: "pending" });
-  const [capturedGameProc, setCapturedGameProc] = useState<string>("");
-  const [uploadProgress, setUploadProgress] =
-    useState<UploadProgressPayload | null>(null);
+  const [activeScenario, setActiveScenario] = useState<ScenarioKey | null>(null);
+  const [clearedScenarios, setClearedScenarios] = useState<{ part1: boolean; part2: boolean }>({
+    part1: false,
+    part2: false,
+  });
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressPayload | null>(null);
 
   // Pending retry state if upload failed
   const [pendingUploadArgs, setPendingUploadArgs] = useState<{
@@ -219,6 +251,21 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     );
   }, [recordingProfile, selectedPresetId]);
 
+  const emptyWindowProbe = useCallback(
+    (): Ets2WindowProbe => ({
+      found: false,
+      pid: null,
+      processName: null,
+      title: null,
+      width: 0,
+      height: 0,
+      nativeSupported: false,
+      hdrEnabled: false,
+      sdrWhiteNits: 80,
+    }),
+    []
+  );
+
   const refreshDiagnostics = useCallback(async () => {
     setLoadingStatus(true);
     setErrorMsg(null);
@@ -226,20 +273,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       const [env, profile, probe] = await Promise.all([
         invoke<AcademyEnvironmentReport>("inspect_academy_environment"),
         invoke<SystemRecordingProfile>("detect_recording_profile"),
-        invoke<Ets2WindowProbe>("probe_ets2_window").catch(
-          () =>
-            ({
-              found: false,
-              pid: null,
-              processName: null,
-              title: null,
-              width: 0,
-              height: 0,
-              nativeSupported: false,
-              hdrEnabled: false,
-              sdrWhiteNits: 80,
-            }) as Ets2WindowProbe
-        ),
+        invoke<Ets2WindowProbe>("probe_ets2_window").catch(emptyWindowProbe),
       ]);
       setEnvReport(env);
       setRecordingProfile(profile);
@@ -274,7 +308,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     } finally {
       setLoadingStatus(false);
     }
-  }, [portalUrl, telemetryToken, isTestMode]);
+  }, [portalUrl, telemetryToken, isTestMode, emptyWindowProbe]);
 
   useEffect(() => {
     refreshDiagnostics();
@@ -317,7 +351,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
       const isInitialCheck = liveAiEventsRef.current.length === 0 && elapsedSec >= 3;
       const isMovingCheck = motion.isMovingNow && sinceLastMs >= 8000;
-      const isStationaryAfterMove = !motion.isMovingNow && hadMovedForLiveRef.current && sinceLastMs >= 8000;
+      const isStationaryAfterMove =
+        !motion.isMovingNow && hadMovedForLiveRef.current && sinceLastMs >= 8000;
       const isHeartbeatCheck = sinceLastMs >= 20000;
 
       if (!isInitialCheck && !isMovingCheck && !isStationaryAfterMove && !isHeartbeatCheck) {
@@ -374,23 +409,25 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
             const ev = data.event as LiveAiEvent;
             liveAiEventsRef.current = [...liveAiEventsRef.current, ev];
             setLiveAiLatest(ev);
+
             if (ev.detectedScenario === "part1" || ev.detectedScenario === "part2") {
-              const key = ev.detectedScenario;
-              setLivePartStatus((prev) => ({
-                ...prev,
-                [key]: ev.clearScreenDetected
-                  ? "cleared"
-                  : prev[key] === "cleared"
-                  ? "cleared"
-                  : "active",
-              }));
+              const key: ScenarioKey = ev.detectedScenario;
+              setActiveScenario(key);
+              if (
+                ev.clearScreenDetected &&
+                !ev.scenarioFailedDetected &&
+                ev.scenarioLikelyFinalExam &&
+                hadMovedForLiveRef.current
+              ) {
+                setClearedScenarios((prev) => ({ ...prev, [key]: true }));
+              }
             }
             if (ev.cameraViolation) {
               setLiveAiViolationCount((c) => c + 1);
             }
           }
         } catch {
-          // ignore live check transient failures
+          // ignore transient live check failures
         } finally {
           liveCheckBusyRef.current = false;
         }
@@ -414,12 +451,9 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
   // Listen to upload progress from Rust
   useEffect(() => {
-    const unlistenPromise = listen<UploadProgressPayload>(
-      "academy_upload_progress",
-      (ev) => {
-        setUploadProgress(ev.payload);
-      }
-    );
+    const unlistenPromise = listen<UploadProgressPayload>("academy_upload_progress", (ev) => {
+      setUploadProgress(ev.payload);
+    });
     return () => {
       unlistenPromise.then((u) => u()).catch(() => {});
     };
@@ -462,7 +496,6 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     }
   }, []);
 
-  // Ensure cleanup on unmount
   useEffect(() => {
     return () => {
       void cleanupAudioAndTracks();
@@ -498,9 +531,19 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     }
   };
 
+  const resetLiveTrackers = () => {
+    liveAiEventsRef.current = [];
+    setLiveAiLatest(null);
+    setLiveAiViolationCount(0);
+    setActiveScenario(null);
+    setClearedScenarios({ part1: false, part2: false });
+    lastLiveCheckMsRef.current = 0;
+    hadMovedForLiveRef.current = false;
+  };
+
   const handleStartExam = async () => {
     if (!telemetryToken) {
-      setErrorMsg("認証トークンがありません。");
+      setErrorMsg("認証トークンがありません。再認証を行ってください。");
       return;
     }
     setErrorMsg(null);
@@ -510,20 +553,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       const [freshEnv, freshProfile, freshProbe] = await Promise.all([
         invoke<AcademyEnvironmentReport>("inspect_academy_environment"),
         invoke<SystemRecordingProfile>("detect_recording_profile"),
-        invoke<Ets2WindowProbe>("probe_ets2_window").catch(
-          () =>
-            ({
-              found: false,
-              pid: null,
-              processName: null,
-              title: null,
-              width: 0,
-              height: 0,
-              nativeSupported: false,
-              hdrEnabled: false,
-              sdrWhiteNits: 80,
-            }) as Ets2WindowProbe
-        ),
+        invoke<Ets2WindowProbe>("probe_ets2_window").catch(emptyWindowProbe),
       ]);
       setEnvReport(freshEnv);
       setRecordingProfile(freshProfile);
@@ -538,7 +568,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
       if (!freshProfile.gameRunning) {
         setErrorMsg(
-          "ETS2 (eurotrucks2.exe) が起動していません。ゲームを起動してから「再診断」を押してください（ゲーム音声のみ収録するため必須です）。"
+          "ETS2 が起動していません。ゲームを起動してから「再診断」を押してください。"
         );
         return;
       }
@@ -552,34 +582,31 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         ? "steam_achievements"
         : "unverified";
 
-      // 案1優先: Windows Graphics Capture + Media Foundation による ETS2 ウィンドウ自動捕捉（ダイアログ不要）
+      // 案1優先: Windows Graphics Capture + Media Foundation による ETS2 ウィンドウ自動捕捉
       if (freshProbe.nativeSupported && freshProbe.found) {
         const initWidth = freshProbe.width || activePreset.width;
         const initHeight = freshProbe.height || activePreset.height;
 
-        const startRes = await fetch(
-          `${portalUrl}/api/desktop/academy-exam/start`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${telemetryToken}`,
-            },
-            body: JSON.stringify({
-              testMode: Boolean(isTestMode),
-              modsClean: freshEnv.modsClean,
-              activeModsCount: freshEnv.activeModsCount,
-              activeMods: freshEnv.activeMods,
-              prereqBooksVerified: prereqVerified,
-              prereqSource,
-              siiBeforeHash: freshEnv.siiHash,
-              siiBeforeMtime: freshEnv.siiMtime,
-              videoHasAudio: true,
-              videoWidth: initWidth,
-              videoHeight: initHeight,
-            }),
-          }
-        );
+        const startRes = await fetch(`${portalUrl}/api/desktop/academy-exam/start`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${telemetryToken}`,
+          },
+          body: JSON.stringify({
+            testMode: Boolean(isTestMode),
+            modsClean: freshEnv.modsClean,
+            activeModsCount: freshEnv.activeModsCount,
+            activeMods: freshEnv.activeMods,
+            prereqBooksVerified: prereqVerified,
+            prereqSource,
+            siiBeforeHash: freshEnv.siiHash,
+            siiBeforeMtime: freshEnv.siiMtime,
+            videoHasAudio: true,
+            videoWidth: initWidth,
+            videoHeight: initHeight,
+          }),
+        });
 
         const startData = await startRes.json();
         if (!startRes.ok || !startData?.submissionId) {
@@ -601,7 +628,6 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
           );
 
           captureModeRef.current = "native_wgc";
-          setCapturedGameProc(nativeInfo.processName || freshProbe.processName || "eurotrucks2.exe");
           recordingDimsRef.current = {
             width: nativeInfo.width,
             height: nativeInfo.height,
@@ -614,12 +640,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
           await invoke("start_academy_exam_telemetry", { examId });
 
-          liveAiEventsRef.current = [];
-          setLiveAiLatest(null);
-          setLiveAiViolationCount(0);
-          setLivePartStatus({ part1: "pending", part2: "pending" });
-          lastLiveCheckMsRef.current = 0;
-          hadMovedForLiveRef.current = false;
+          resetLiveTrackers();
           recordingStartMsRef.current = Date.now();
           setStep("recording");
 
@@ -636,27 +657,19 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
           }
           return;
         } catch (nativeErr: any) {
-          await abortStartedExamSilently(
-            examId,
-            "自動捕捉起動失敗のためフォールバック切替"
-          );
+          await abortStartedExamSilently(examId, "自動捕捉起動失敗のためフォールバック切替");
           setNativeFallbackNotice(
-            `ETS2 自動捕捉が利用できなかったため画面選択へ切り替えました（排他フルスクリーンの場合はボーダーレス設定をおすすめします）: ${
+            `自動捕捉が利用できなかったため手動選択に切り替えました（ETS2 をボーダーレス表示にすると自動で捕捉できます）: ${
               nativeErr?.message || String(nativeErr)
             }`
           );
         }
       }
 
-      // フォールバック: WASAPI Loopback + getDisplayMedia（手動選択時は ETS2 以外の誤選択をチェック）
+      // フォールバック: WASAPI Loopback + getDisplayMedia
       captureModeRef.current = "display_media";
 
-      const audioInfo = await invoke<GameAudioCaptureInfo>(
-        "start_game_audio_capture"
-      );
-      setCapturedGameProc(audioInfo.processName);
-
-      // Setup Web Audio synthesizer node (NOT connected to speakers)
+      const audioInfo = await invoke<GameAudioCaptureInfo>("start_game_audio_capture");
       const audioCtx = new AudioContext({ sampleRate: audioInfo.sampleRate || 48000 });
       if (audioCtx.state === "suspended") {
         await audioCtx.resume();
@@ -665,35 +678,31 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       nextAudioTimeRef.current = audioCtx.currentTime;
       audioCtxRef.current = audioCtx;
 
-      const unlistenPcm = await listen<GameAudioPcmChunk>(
-        "academy_game_audio_pcm",
-        (ev) => {
-          const ctx = audioCtxRef.current;
-          if (!ctx || ctx.state === "closed") return;
-          const { sampleRate, channels, pcm16Base64 } = ev.payload;
-          const chArrays = decodePcm16Base64ToFloat32(pcm16Base64, channels);
-          const frameLen = chArrays[0]?.length || 0;
-          if (frameLen === 0) return;
+      const unlistenPcm = await listen<GameAudioPcmChunk>("academy_game_audio_pcm", (ev) => {
+        const ctx = audioCtxRef.current;
+        if (!ctx || ctx.state === "closed") return;
+        const { sampleRate, channels, pcm16Base64 } = ev.payload;
+        const chArrays = decodePcm16Base64ToFloat32(pcm16Base64, channels);
+        const frameLen = chArrays[0]?.length || 0;
+        if (frameLen === 0) return;
 
-          const audioBuf = ctx.createBuffer(channels, frameLen, sampleRate);
-          for (let ch = 0; ch < channels; ch++) {
-            audioBuf.getChannelData(ch).set(chArrays[ch]);
-          }
-          const src = ctx.createBufferSource();
-          src.buffer = audioBuf;
-          src.connect(destNode);
-
-          const nowT = ctx.currentTime;
-          if (nextAudioTimeRef.current < nowT) {
-            nextAudioTimeRef.current = nowT + 0.02;
-          }
-          src.start(nextAudioTimeRef.current);
-          nextAudioTimeRef.current += audioBuf.duration;
+        const audioBuf = ctx.createBuffer(channels, frameLen, sampleRate);
+        for (let ch = 0; ch < channels; ch++) {
+          audioBuf.getChannelData(ch).set(chArrays[ch]);
         }
-      );
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(destNode);
+
+        const nowT = ctx.currentTime;
+        if (nextAudioTimeRef.current < nowT) {
+          nextAudioTimeRef.current = nowT + 0.02;
+        }
+        src.start(nextAudioTimeRef.current);
+        nextAudioTimeRef.current += audioBuf.duration;
+      });
       pcmUnlistenRef.current = unlistenPcm;
 
-      // Request video ONLY (audio: false strictly enforced so desktop/mic audio is NEVER captured)
       let displayStream: MediaStream;
       try {
         displayStream = await navigator.mediaDevices.getDisplayMedia({
@@ -748,30 +757,26 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         return;
       }
 
-      // Register submission on portal
-      const startRes = await fetch(
-        `${portalUrl}/api/desktop/academy-exam/start`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${telemetryToken}`,
-          },
-          body: JSON.stringify({
-            testMode: Boolean(isTestMode),
-            modsClean: freshEnv.modsClean,
-            activeModsCount: freshEnv.activeModsCount,
-            activeMods: freshEnv.activeMods,
-            prereqBooksVerified: prereqVerified,
-            prereqSource,
-            siiBeforeHash: freshEnv.siiHash,
-            siiBeforeMtime: freshEnv.siiMtime,
-            videoHasAudio: true,
-            videoWidth: width,
-            videoHeight: height,
-          }),
-        }
-      );
+      const startRes = await fetch(`${portalUrl}/api/desktop/academy-exam/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${telemetryToken}`,
+        },
+        body: JSON.stringify({
+          testMode: Boolean(isTestMode),
+          modsClean: freshEnv.modsClean,
+          activeModsCount: freshEnv.activeModsCount,
+          activeMods: freshEnv.activeMods,
+          prereqBooksVerified: prereqVerified,
+          prereqSource,
+          siiBeforeHash: freshEnv.siiHash,
+          siiBeforeMtime: freshEnv.siiMtime,
+          videoHasAudio: true,
+          videoWidth: width,
+          videoHeight: height,
+        }),
+      });
 
       const startData = await startRes.json();
       if (!startRes.ok || !startData?.submissionId) {
@@ -796,8 +801,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         "video/mp4",
       ];
       const mimeType =
-        preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) ||
-        "video/webm";
+        preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || "video/webm";
       const ext = mimeType.includes("mp4") ? "mp4" : "webm";
 
       recordingDimsRef.current = {
@@ -848,12 +852,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
           // ignore
         }
       }
-      liveAiEventsRef.current = [];
-      setLiveAiLatest(null);
-      setLiveAiViolationCount(0);
-      setLivePartStatus({ part1: "pending", part2: "pending" });
-      lastLiveCheckMsRef.current = 0;
-      hadMovedForLiveRef.current = false;
+      resetLiveTrackers();
       mediaRecorderRef.current = recorder;
       recordingStartMsRef.current = Date.now();
       recorder.start(2000);
@@ -910,6 +909,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
   const handleFinishAndSubmit = async () => {
     if (!activeExamId) return;
     setStep("uploading");
+    setUploadProgress(null);
     setErrorMsg(null);
 
     try {
@@ -933,20 +933,15 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       }
       await restoreOverlay();
 
-      const telResult = await invoke<TelemetryStopResult>(
-        "stop_academy_exam_telemetry"
-      );
-      const afterEnv = await invoke<AcademyEnvironmentReport>(
-        "inspect_academy_environment"
-      );
+      const telResult = await invoke<TelemetryStopResult>("stop_academy_exam_telemetry");
+      const afterEnv = await invoke<AcademyEnvironmentReport>("inspect_academy_environment");
       setEnvReport(afterEnv);
 
       const durationSec = Math.max(
         1,
         Math.round((Date.now() - recordingStartMsRef.current) / 1000)
       );
-      const { width, height, hasAudio, mimeType, ext } =
-        recordingDimsRef.current;
+      const { width, height, hasAudio, mimeType, ext } = recordingDimsRef.current;
       const fileName = `${activeExamCode}_${activeExamId}.${ext}`;
 
       const completePayload = {
@@ -1007,9 +1002,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
     try {
       if (captureModeRef.current === "native_wgc") {
-        await invoke("stop_native_academy_recording", {
-          examId: activeExamId,
-        }).catch(() => {});
+        await invoke("stop_native_academy_recording", { examId: activeExamId }).catch(() => {});
       } else {
         const rec = mediaRecorderRef.current;
         if (rec && rec.state !== "inactive") {
@@ -1019,32 +1012,28 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
         await writeChainRef.current;
       }
       await invoke("stop_academy_exam_telemetry").catch(() => {});
-      await invoke("academy_cleanup_local_video", { examId: activeExamId }).catch(
-        () => {}
-      );
+      await invoke("academy_cleanup_local_video", { examId: activeExamId }).catch(() => {});
       await restoreOverlay();
 
       const durationSec = Math.max(
         0,
         Math.round((Date.now() - recordingStartMsRef.current) / 1000)
       );
-      await fetch(
-        `${portalUrl}/api/desktop/academy-exam/${activeExamId}/abort`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${telemetryToken}`,
-          },
-          body: JSON.stringify({
-            durationSec,
-            reason: "ユーザーによる中止",
-          }),
-        }
-      );
+      await fetch(`${portalUrl}/api/desktop/academy-exam/${activeExamId}/abort`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${telemetryToken}`,
+        },
+        body: JSON.stringify({
+          durationSec,
+          reason: "ユーザーによる中止",
+        }),
+      });
 
       setActiveExamId("");
       setActiveExamCode("");
+      resetLiveTrackers();
       setStep("ready");
       await refreshDiagnostics();
     } catch (err: any) {
@@ -1061,49 +1050,159 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
     (Boolean(isTestMode) || Boolean(envReport?.modsClean)) &&
     gameRunning &&
     !loadingStatus;
+  const bothCleared = clearedScenarios.part1 && clearedScenarios.part2;
+
+  const activeStepIdx = STEP_ITEMS.findIndex(
+    (item) => item.id === (step === "error" ? "uploading" : step)
+  );
+
+  // Live monitor presentation
+  const liveBanner = useMemo(() => {
+    if (bothCleared) {
+      return {
+        tone: "emerald" as const,
+        icon: CheckCircle2,
+        text: "最終試験 (その 1・その 2) の両方でクリアを検知しました。「試験を終了して提出」を押してください。",
+      };
+    }
+    if (!liveAiLatest) {
+      return {
+        tone: "muted" as const,
+        icon: Sparkles,
+        text: "AI リアルタイム監視を準備中...（走行開始後に自動でチェックを行います）",
+      };
+    }
+    if (liveAiLatest.cameraViolation) {
+      return {
+        tone: "danger" as const,
+        icon: AlertTriangle,
+        text: `走行中の車外視点を検知しました (${liveAiLatest.timestampLabel})。車内または窓出し視点に戻してください。`,
+      };
+    }
+    if (liveAiLatest.scenarioFailedDetected) {
+      return {
+        tone: "amber" as const,
+        icon: RotateCcw,
+        text: "コース内で失格になりました — ゲーム内で「リスタート」して再挑戦してください（録画はそのまま継続できます）。",
+      };
+    }
+    if (liveAiLatest.clearScreenDetected && clearedScenarios.part1 && !clearedScenarios.part2) {
+      return {
+        tone: "emerald" as const,
+        icon: CheckCircle2,
+        text: "「最終試験 (その 1)」のクリアを検知しました。録画を止めずに「その 2」へ進んでください。",
+      };
+    }
+    if (liveAiLatest.clearScreenDetected && clearedScenarios.part2 && !clearedScenarios.part1) {
+      return {
+        tone: "emerald" as const,
+        icon: CheckCircle2,
+        text: "「最終試験 (その 2)」のクリアを検知しました。「その 1」も完了済みなら提出できます。",
+      };
+    }
+    if (!liveAiLatest.inAcademy) {
+      return {
+        tone: "amber" as const,
+        icon: AlertTriangle,
+        text: "ドライビングアカデミー画面を待機中です（チャプター 5 最終試験を開いてください）。",
+      };
+    }
+    return {
+      tone: "info" as const,
+      icon: Sparkles,
+      text: `監視中 · ${liveAiLatest.shortMessage}`,
+    };
+  }, [bothCleared, liveAiLatest, clearedScenarios.part1, clearedScenarios.part2]);
+
+  const LiveBannerIcon = liveBanner.icon;
 
   return (
-    <div className="flex-1 bg-[#0c0f1a] text-white flex flex-col min-h-0 overflow-hidden">
+    <div className="relative flex-1 bg-[#09090b] text-zinc-100 flex flex-col min-h-0 overflow-hidden antialiased select-none">
+      {/* Ambient Brand Glow */}
+      <div className="absolute -top-36 -left-36 w-96 h-96 rounded-full bg-[#ff1155]/[0.07] blur-[110px] pointer-events-none" />
       <video ref={captureVideoRef} muted playsInline className="hidden" />
-      {/* Header: Dedicated Trainee Mode vs Normal Instructor/Driver Mode */}
-      <div className="flex items-center justify-between px-4 py-2 bg-[#14182a] border-b border-white/10 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+
+      {/* Top Glass Shell Header */}
+      <header className="relative z-10 flex items-center justify-between gap-3 px-4 py-2.5 bg-[#121217]/90 backdrop-blur-xl border-b border-white/[0.08] shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
           {!isTraineeOnly && (
             <button
               type="button"
               disabled={step === "recording" || step === "uploading"}
               onClick={onBack}
-              className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs font-bold flex items-center gap-1 shrink-0"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] disabled:opacity-40 text-xs font-semibold text-zinc-200 transition"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>戻る</span>
             </button>
           )}
-          <div className="flex items-center gap-2 truncate">
-            {isTraineeOnly && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#ff1155] text-white text-[10px] font-black shrink-0">
-                <GraduationCap className="w-3 h-3" /> 技能研修専用モード
-              </span>
-            )}
-            {isTestMode && (
-              <span className="inline-flex items-center px-2 py-0.5 rounded bg-purple-600 text-white text-[10px] font-black shrink-0">
-                TEST MODE
-              </span>
-            )}
-            <span className="text-sm font-black tracking-wide truncate">
-              {isTraineeOnly
-                ? `${driverName}${traineeId ? ` (${traineeId})` : ""}`
-                : "ドライビングアカデミー 技能試験"}
-            </span>
+          <div className="w-7 h-7 rounded-xl bg-[#ff1155]/15 border border-[#ff1155]/35 flex items-center justify-center shrink-0">
+            <GraduationCap className="w-4 h-4 text-[#ff1155]" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h1 className="text-xs sm:text-sm font-bold text-white tracking-tight truncate">
+                技能試験（ドライビングアカデミー）
+              </h1>
+              {isTestMode && (
+                <span className="px-1.5 py-0.5 rounded-md bg-purple-500/20 border border-purple-500/35 text-purple-300 text-[10px] font-bold shrink-0">
+                  TEST
+                </span>
+              )}
+            </div>
+            <div className="text-[10px] text-zinc-400 truncate">
+              {driverName}
+              {traineeId ? ` · #${traineeId}` : ""}
+            </div>
           </div>
         </div>
 
+        {/* 4-Step Progress Indicator */}
+        <nav aria-label="試験進行状況" className="hidden md:flex items-center gap-1.5">
+          {STEP_ITEMS.map((item, idx) => {
+            const isCurrent = idx === activeStepIdx;
+            const isCompleted = idx < activeStepIdx;
+            return (
+              <React.Fragment key={item.id}>
+                <div
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition ${
+                    isCurrent
+                      ? "bg-[#ff1155]/15 border-[#ff1155]/45 text-white shadow-[0_0_14px_rgba(255,17,85,0.2)]"
+                      : isCompleted
+                      ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-300"
+                      : "bg-[#0e0e12] border-white/[0.06] text-zinc-500"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isCurrent
+                        ? "bg-[#ff1155]"
+                        : isCompleted
+                        ? "bg-emerald-400"
+                        : "bg-zinc-600"
+                    }`}
+                  />
+                  <span>{item.label}</span>
+                </div>
+                {idx < STEP_ITEMS.length - 1 && (
+                  <div
+                    className={`w-4 h-px ${
+                      idx < activeStepIdx ? "bg-emerald-500/40" : "bg-white/[0.08]"
+                    }`}
+                  />
+                )}
+              </React.Fragment>
+            );
+          })}
+        </nav>
+
+        {/* Right Utility Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             disabled={loadingStatus || step === "recording" || step === "uploading"}
             onClick={refreshDiagnostics}
-            className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs font-bold flex items-center gap-1"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] disabled:opacity-40 text-xs font-semibold text-zinc-200 transition"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus ? "animate-spin" : ""}`} />
             <span>再診断</span>
@@ -1114,10 +1213,10 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               type="button"
               disabled={step === "recording" || step === "uploading"}
               onClick={onOpenDiagnostics}
-              className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs font-bold flex items-center gap-1"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] disabled:opacity-40 text-xs font-semibold text-zinc-200 transition"
             >
               <Stethoscope className="w-3.5 h-3.5" />
-              <span>システム診断</span>
+              <span className="hidden sm:inline">システム診断</span>
             </button>
           )}
 
@@ -1126,11 +1225,11 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               type="button"
               disabled={step === "recording" || step === "uploading"}
               onClick={onSwitchAccount}
-              className="px-2 py-1 rounded bg-white/5 hover:bg-white/15 disabled:opacity-40 text-[11px] font-bold flex items-center gap-1 text-zinc-300"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] disabled:opacity-40 text-[11px] font-semibold text-zinc-400 hover:text-zinc-200 transition"
               title="ポータルで別アカウントに切り替える"
             >
-              <LogOut className="w-3 h-3" />
-              <span>再認証</span>
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">再認証</span>
             </button>
           )}
 
@@ -1139,503 +1238,615 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
               type="button"
               disabled={step === "recording" || step === "uploading"}
               onClick={onExitTestMode}
-              className="px-2.5 py-1 rounded bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-[11px] font-bold flex items-center gap-1 text-white"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/35 disabled:opacity-40 text-xs font-bold text-purple-200 transition"
             >
-              <LogOut className="w-3 h-3" />
+              <LogOut className="w-3.5 h-3.5" />
               <span>テスト終了</span>
             </button>
           )}
         </div>
-      </div>
+      </header>
 
-      {/* Main Scrollable Content */}
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 text-xs">
+      {/* Main Viewport */}
+      <main className="relative z-10 flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-3">
         {isTestMode && (
-          <div className="p-2 rounded-lg bg-purple-500/20 border border-purple-500/40 text-purple-100 text-[11px] leading-snug">
-            <strong>Founder テストモード稼働中:</strong>{" "}
-            研修生専用UI・録画・Google Drive・Gemini AI・管理画面審査まで一気通貫でテストできます（応募・役職・他指導員通知は一切変更されません）。
+          <div className="px-3 py-1.5 rounded-xl bg-purple-500/12 border border-purple-500/25 text-purple-200 text-[11px] flex items-center justify-between gap-2 shrink-0">
+            <span className="truncate">
+              <strong>Founder テストモード:</strong>{" "}
+              審査動作の検証用です（本番の応募・役職・他指導員通知には反映されません）。
+            </span>
           </div>
         )}
 
-        {errorMsg && (
-          <div className="p-2.5 rounded-lg bg-red-500/20 border border-red-500/40 text-red-200 flex items-start gap-2">
+        {errorMsg && step !== "error" && (
+          <div className="p-3 rounded-xl bg-red-500/12 border border-red-500/30 text-red-200 text-xs flex items-start gap-2.5 shrink-0">
             <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-            <span className="leading-snug">{errorMsg}</span>
+            <span className="leading-relaxed">{errorMsg}</span>
           </div>
         )}
 
-        {step === "recording" && (
-          <div className="p-3.5 rounded-xl bg-red-950/60 border-2 border-red-500 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 text-white font-black animate-pulse">
-                  <CircleDot className="w-3 h-3" /> REC
-                </span>
-                <span className="font-mono font-black text-sm">
-                  {activeExamCode}
-                </span>
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/40 text-emerald-300 font-bold">
-                  {activePreset.width}x{activePreset.height} {activePreset.fps}fps
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5 font-mono text-sm font-black">
-                <Volume2 className="w-4 h-4 text-emerald-400" />
-                <span className="text-[10px] text-emerald-300 font-sans">
-                  {capturedGameProc || "ETS2"}音声のみ
-                </span>
-                <span>{formatClock(liveStats?.elapsedSec ?? 0)}</span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-4 gap-2 text-center">
-              <div className="p-2 rounded bg-black/40">
-                <div className="text-[10px] text-zinc-400">速度</div>
-                <div className="font-mono font-black text-sm">
-                  {Math.abs(telemetry.speed).toFixed(1)}
-                </div>
-              </div>
-              <div className="p-2 rounded bg-black/40">
-                <div className="text-[10px] text-zinc-400">視点制限</div>
-                <div
-                  className={`font-bold text-[11px] ${
-                    liveStats?.isMovingNow ? "text-sky-400" : "text-emerald-400"
-                  }`}
-                >
-                  {liveStats?.isMovingNow ? "車内のみ" : "全視点可"}
-                </div>
-              </div>
-              <div className="p-2 rounded bg-black/40">
-                <div className="text-[10px] text-zinc-400">切り返し</div>
-                <div className="font-mono font-black text-sm">
-                  {liveStats?.gearSwitchCount ?? 0}回
-                </div>
-              </div>
-              <div className="p-2 rounded bg-black/40">
-                <div className="text-[10px] text-zinc-400">ダメージ増</div>
-                <div className="font-mono font-black text-sm">
-                  +{((liveStats?.damageDelta ?? 0) * 100).toFixed(1)}%
-                </div>
-              </div>
-            </div>
-
-            {/* Hybrid Layer 1: Live AI Monitor Strip & Dual-Scenario Progress */}
-            <div className="space-y-1.5">
-              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
-                {(
-                  [
-                    { key: "part1", label: "最終試験 (その 1)" },
-                    { key: "part2", label: "最終試験 (その 2)" },
-                  ] as const
-                ).map((item) => {
-                  const st = livePartStatus[item.key];
-                  return (
-                    <div
-                      key={item.key}
-                      className={`px-2 py-1 rounded-md border flex items-center justify-between font-bold ${
-                        st === "cleared"
-                          ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200"
-                          : st === "active"
-                          ? "bg-sky-500/20 border-sky-400/50 text-sky-200"
-                          : "bg-black/35 border-white/10 text-zinc-400"
-                      }`}
-                    >
-                      <span>{item.label}</span>
-                      <span>
-                        {st === "cleared"
-                          ? "✅ クリア検知"
-                          : st === "active"
-                          ? "▶ 受講中"
-                          : "待機中"}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div
-                className={`p-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
-                  liveAiLatest?.cameraViolation
-                    ? "bg-red-600/30 border-red-400 text-red-100"
-                    : liveAiLatest?.clearScreenDetected
-                    ? "bg-emerald-600/25 border-emerald-400 text-emerald-100"
-                    : liveAiLatest && !liveAiLatest.inAcademy
-                    ? "bg-amber-500/25 border-amber-400 text-amber-100"
-                    : "bg-black/40 border-white/10 text-zinc-200"
-                }`}
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <Sparkles className="w-3.5 h-3.5 text-[#ff1155] shrink-0" />
-                  <span className="truncate font-bold">
-                    {liveAiLatest
-                      ? liveAiLatest.cameraViolation
-                        ? `⚠️ 外部視点検知！車内/リーンアウトに戻してください (${liveAiLatest.timestampLabel})`
-                        : livePartStatus.part1 === "cleared" && livePartStatus.part2 === "cleared"
-                        ? "✅ 最終試験 (その 1・その 2) 両方のクリアを検知！「試験終了＆自動提出」を押してください"
-                        : liveAiLatest.clearScreenDetected
-                        ? liveAiLatest.detectedScenario === "part1"
-                          ? "✅ 最終試験 (その 1) クリア検知！録画を止めずに続けて「最終試験 (その 2)」へ進んでください"
-                          : liveAiLatest.detectedScenario === "part2"
-                          ? "✅ 最終試験 (その 2) クリア検知！「その 1」も完了済みなら「試験終了＆自動提出」を押してください"
-                          : "✅ クリア画面を検知しました（その 1・その 2 両方完了後に提出してください）"
-                        : !liveAiLatest.inAcademy
-                        ? "⚠️ ドライビングアカデミー画面が確認できません（チャプター5 最終試験 その1・その2 を開いてください）"
-                        : `AI監視正常: ${liveAiLatest.shortMessage}`
-                      : "AIリアルタイム監視待機中（走行開始後・数秒おきに自動チェック）"}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
-                  {liveAiViolationCount > 0 && (
-                    <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-black">
-                      警告 {liveAiViolationCount}
-                    </span>
-                  )}
-                  {liveAiLatest && (
-                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-zinc-300">
-                      {liveAiLatest.modelUsed}
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={handleFinishAndSubmit}
-                className="flex-1 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm flex items-center justify-center gap-1.5"
-              >
-                <Square className="w-4 h-4 fill-current" />
-                <span>試験終了＆自動提出</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleAbortExam}
-                className="px-4 py-2.5 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-white font-bold"
-              >
-                中止
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === "uploading" && (
-          <div className="p-4 rounded-xl bg-blue-950/50 border border-blue-500/40 space-y-2.5">
-            <div className="flex items-center justify-between font-bold">
-              <span className="flex items-center gap-1.5">
-                <UploadCloud className="w-4 h-4 text-blue-400 animate-bounce" />
-                録画・テレメトリーデータをアップロード中...
-              </span>
-              <span className="font-mono">
-                {uploadProgress ? `${uploadProgress.percent.toFixed(1)}%` : "準備中..."}
-              </span>
-            </div>
-            <div className="h-2.5 rounded-full bg-black/50 overflow-hidden">
-              <div
-                className="h-full bg-blue-500 transition-all duration-300"
-                style={{ width: `${uploadProgress?.percent ?? 10}%` }}
-              />
-            </div>
-            <p className="text-[11px] text-zinc-300">
-              アプリを閉じずにお待ちください（8MBチャンク分割送信中）。
-            </p>
-          </div>
-        )}
-
-        {step === "error" && pendingUploadArgs && (
-          <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-between gap-2">
-            <span>ローカルに録画が保持されています。通信回復後に再送信できます。</span>
-            <button
-              type="button"
-              onClick={() => executeUpload(pendingUploadArgs)}
-              className="px-3 py-1.5 rounded-lg bg-amber-500 text-black font-black shrink-0"
-            >
-              再送信する
-            </button>
-          </div>
-        )}
-
-        {step === "done" && (
-          <div className="p-3.5 rounded-xl bg-emerald-500/20 border border-emerald-500/40 space-y-1">
-            <div className="font-black text-emerald-300 flex items-center gap-1.5 text-sm">
-              <CheckCircle2 className="w-4 h-4" />
-              <span>
-                {isTestMode
-                  ? "テスト提出完了！Google Drive 保存 ＆ AI一次チェックを開始しました"
-                  : "提出完了！Google Drive 保存 ＆ AI一次チェックを開始しました"}
-              </span>
-            </div>
-            <p className="text-[11px] text-emerald-100/90">
-              {isTestMode
-                ? "ポータルの `/admin/training/academy-exams` に「テスト」バッジ付きで登録されます（他の指導員への通知や本番データ変更はありません）。"
-                : "AI一次チェック完了後、指導員が最終審査を行いポータル・Discordでお知らせします（動画は7日後に自動削除されます）。"}
-            </p>
-          </div>
-        )}
-
+        {/* ==================== STEP 1: READY (Bento 2-Pane) ==================== */}
         {step === "ready" && (
-          <>
-            {/* Pre-flight Check Grid */}
-            <div className="grid grid-cols-2 gap-2">
-              <div
-                className={`p-2 rounded-lg border ${
-                  isTestMode || portalStatus?.isWrittenPassed
-                    ? "bg-emerald-500/10 border-emerald-500/30"
-                    : "bg-red-500/10 border-red-500/30"
-                }`}
-              >
-                <div className="text-[10px] text-zinc-400">学科研修 / 回数制限</div>
-                <div className="font-bold mt-0.5 flex items-center gap-1">
-                  {portalStatus?.eligible ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <XCircle className="w-3.5 h-3.5 text-red-400" />
-                  )}
-                  <span>
-                    {!portalStatus
-                      ? "確認中..."
-                      : isTestMode
-                      ? "テストモード（資格・回数制限バイパス）"
-                      : `本日 ${portalStatus.todayAttempts}/${portalStatus.dailyLimit} ・ 残り ${portalStatus.remainingAttempts}/${portalStatus.totalLimit}`}
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 flex-1 min-h-0">
+            {/* Left Column: Mission Brief + Rules + Start CTA */}
+            <div className="md:col-span-7 flex flex-col justify-between gap-3 rounded-2xl bg-[#18181f]/75 backdrop-blur-xl border border-white/[0.08] p-4 shadow-[0_8px_32px_rgba(0,0,0,0.35)]">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#ff1155]/15 border border-[#ff1155]/35 text-[#ff3377] text-[10px] font-bold tracking-wide">
+                    課題指定 · トラック運転の基本
+                  </span>
+                  <span className="text-[11px] text-zinc-400 font-medium">
+                    1本の録画で連続受験
                   </span>
                 </div>
+
+                <div>
+                  <h2 className="text-base sm:text-lg font-bold text-white tracking-tight">
+                    チャプター 5「最終試験」その 1・その 2 の両方
+                  </h2>
+                  <p className="text-[11px] text-zinc-400 mt-1 leading-relaxed">
+                    録画を止めずに「その 1」と「その 2」の両方を正式にクリアしてから提出してください。
+                  </p>
+                </div>
+
+                {/* 2 Scenarios Overview */}
+                <div className="grid grid-cols-2 gap-2">
+                  {SCENARIO_DEFS.map((sc, index) => (
+                    <div
+                      key={sc.key}
+                      className="rounded-xl bg-[#0e0e12] border border-white/[0.06] p-3 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-100">
+                          {index === 0 ? (
+                            <Route className="w-3.5 h-3.5 text-[#ff1155]" />
+                          ) : (
+                            <ParkingSquare className="w-3.5 h-3.5 text-[#ff1155]" />
+                          )}
+                          {sc.title}
+                        </span>
+                        <span className="text-[10px] font-mono text-zinc-400">{sc.goalsLabel}</span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400 leading-snug">{sc.subtitle}</p>
+                    </div>
+                  ))}
+                </div>
+
+                {/* 3 Concise Exam Rules */}
+                <div className="space-y-1.5 pt-0.5">
+                  <div className="flex items-center gap-2 rounded-xl bg-[#0e0e12] border border-white/[0.06] px-3 py-2 text-[11px]">
+                    <Eye className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span className="text-zinc-200">
+                      <strong>視点制限:</strong> 走行中は「車内視点 / 窓出し視点」のみ（完全停車中のみ全視点可）
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 rounded-xl bg-[#0e0e12] border border-white/[0.06] px-3 py-2 text-[11px]">
+                    <RotateCcw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="text-zinc-200">
+                      <strong>失格時の再挑戦:</strong> 接触・コース外で失格になったら録画のまま「リスタート」可能
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 rounded-xl bg-[#0e0e12] border border-white/[0.06] px-3 py-2 text-[11px]">
+                    <Volume2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span className="text-zinc-200">
+                      <strong>プライバシー保護:</strong> ETS2 のゲーム音のみ収録（<MicOff className="inline w-3 h-3 mx-0.5 text-zinc-400" />マイク / <MonitorOff className="inline w-3 h-3 mx-0.5 text-zinc-400" />他アプリ音声なし・7日後自動削除）
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                {nativeFallbackNotice && (
+                  <div className="p-2.5 rounded-xl bg-amber-500/12 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
+                    {nativeFallbackNotice}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={!canStart}
+                  onClick={handleStartExam}
+                  className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#ff1155] to-[#ff3377] hover:brightness-110 active:scale-[0.99] disabled:opacity-40 disabled:pointer-events-none text-white font-bold text-sm flex items-center justify-center gap-2 shadow-[0_4px_20px_rgba(255,17,85,0.32)] transition"
+                >
+                  <Video className="w-4 h-4" />
+                  <span>
+                    {windowProbe?.nativeSupported && windowProbe.found
+                      ? "ETS2 を自動捕捉して技能試験を開始"
+                      : "ETS2 画面を選択して技能試験を開始"}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Right Column: Diagnostics + Quality + Recent History */}
+            <div className="md:col-span-5 flex flex-col gap-3">
+              {/* Pre-flight Check Bento Card */}
+              <div className="rounded-2xl bg-[#18181f]/75 backdrop-blur-xl border border-white/[0.08] p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs font-bold text-zinc-200">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#ff1155]" />
+                    事前チェック
+                  </span>
+                  {windowProbe?.hdrEnabled && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/25 text-sky-300 text-[10px] font-semibold">
+                      HDR補正 ON
+                    </span>
+                  )}
+                </div>
+
+                <div className="space-y-1.5 text-[11px]">
+                  {/* Eligibility */}
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#0e0e12] border border-white/[0.05]">
+                    <span className="text-zinc-400">学科 / 回数</span>
+                    <span className="inline-flex items-center gap-1 font-semibold">
+                      {portalStatus?.eligible ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                      )}
+                      <span className="font-mono tabular-nums text-zinc-100">
+                        {!portalStatus
+                          ? "確認中..."
+                          : isTestMode
+                          ? "テスト権限 (制限なし)"
+                          : `本日 ${portalStatus.todayAttempts}/${portalStatus.dailyLimit} ・ 残${portalStatus.remainingAttempts}`}
+                      </span>
+                    </span>
+                  </div>
+
+                  {/* Mods */}
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#0e0e12] border border-white/[0.05]">
+                    <span className="text-zinc-400">MOD 検査</span>
+                    <span className="inline-flex items-center gap-1 font-semibold">
+                      {envReport?.modsClean ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <XCircle
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            isTestMode ? "text-amber-400" : "text-red-400"
+                          }`}
+                        />
+                      )}
+                      <span className="text-zinc-100">
+                        {!envReport
+                          ? "検査中..."
+                          : !envReport.gameLogFound
+                          ? "ログ未検出"
+                          : envReport.modsClean
+                          ? "MOD なし (正常)"
+                          : `${envReport.activeModsCount}件検出`}
+                      </span>
+                    </span>
+                  </div>
+
+                  {/* Prerequisites */}
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#0e0e12] border border-white/[0.05]">
+                    <span className="text-zinc-400">基本 1〜4</span>
+                    <span className="inline-flex items-center gap-1 font-semibold">
+                      {prereqOk ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      )}
+                      <span className="text-zinc-100">
+                        {prereqOk ? "完了確認済" : "未確認 (要事前完了)"}
+                      </span>
+                    </span>
+                  </div>
+
+                  {/* Game & Capture */}
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#0e0e12] border border-white/[0.05]">
+                    <span className="text-zinc-400">ETS2 捕捉</span>
+                    <span className="inline-flex items-center gap-1 font-semibold truncate">
+                      {gameRunning ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                      )}
+                      <span className="text-zinc-100 truncate">
+                        {gameRunning
+                          ? windowProbe?.found
+                            ? `自動捕捉可 (${windowProbe.width}×${windowProbe.height})`
+                            : isGameConnected
+                            ? "接続済 (手動選択)"
+                            : "起動済 (再診断推奨)"
+                          : "ETS2 未起動"}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+
                 {portalStatus?.ineligibleReason && (
-                  <div className="text-[10px] text-red-300 mt-0.5">
+                  <div className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg px-2.5 py-1.5">
                     {portalStatus.ineligibleReason}
                   </div>
                 )}
               </div>
 
-              <div
-                className={`p-2 rounded-lg border ${
-                  envReport?.modsClean
-                    ? "bg-emerald-500/10 border-emerald-500/30"
-                    : isTestMode
-                    ? "bg-amber-500/10 border-amber-500/30"
-                    : "bg-red-500/10 border-red-500/30"
-                }`}
-              >
-                <div className="text-[10px] text-zinc-400">MOD無効化検査</div>
-                <div className="font-bold mt-0.5 flex items-center gap-1">
-                  {envReport?.modsClean ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <XCircle className={`w-3.5 h-3.5 ${isTestMode ? "text-amber-400" : "text-red-400"}`} />
-                  )}
-                  <span>
-                    {!envReport
-                      ? "検査中..."
-                      : !envReport.gameLogFound
-                      ? "game.log.txt 未検出"
-                      : envReport.modsClean
-                      ? "MOD 0件 (正常)"
-                      : `MOD ${envReport.activeModsCount}件検出`}
-                  </span>
-                </div>
-                {isTestMode && !envReport?.modsClean && (
-                  <div className="text-[10px] text-amber-300 mt-0.5">
-                    ※テストモードのためこのまま開始可能
+              {/* Quality Selector Card */}
+              {recordingProfile && (
+                <div className="rounded-2xl bg-[#18181f]/75 backdrop-blur-xl border border-white/[0.08] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-200">
+                      <Cpu className="w-3.5 h-3.5 text-sky-400" />
+                      録画品質
+                    </span>
+                    <span className="text-[10px] font-mono tabular-nums text-zinc-500">
+                      {recordingProfile.cpuThreads}T / {recordingProfile.totalMemoryGb}GB
+                    </span>
                   </div>
-                )}
-              </div>
 
-              <div
-                className={`p-2 rounded-lg border ${
-                  prereqOk
-                    ? "bg-emerald-500/10 border-emerald-500/30"
-                    : "bg-amber-500/10 border-amber-500/30"
-                }`}
-              >
-                <div className="text-[10px] text-zinc-400">前提「運転の基本 1〜4」</div>
-                <div className="font-bold mt-0.5 flex items-center gap-1">
-                  {prereqOk ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
-                  )}
-                  <span>
-                    {prereqOk
-                      ? "完了確認済"
-                      : `未確認 (.sii ${envReport?.completedScenarios.length ?? 0}件 / Steam ${portalStatus?.steamAcademy1CompletedCount ?? 0}件)`}
-                  </span>
-                </div>
-              </div>
-
-              <div
-                className={`p-2 rounded-lg border ${
-                  gameRunning
-                    ? "bg-emerald-500/10 border-emerald-500/30"
-                    : "bg-red-500/10 border-red-500/30"
-                }`}
-              >
-                <div className="text-[10px] text-zinc-400 flex items-center justify-between gap-1">
-                  <span>ゲーム起動・音声・自動捕捉</span>
-                  <div className="flex items-center gap-1">
-                    {windowProbe?.hdrEnabled && (
-                      <span className="px-1 rounded bg-sky-500/20 text-sky-300 font-bold text-[9px]">
-                        HDR→SDR自動補正ON ({windowProbe.sdrWhiteNits} nits)
-                      </span>
-                    )}
-                    {windowProbe?.nativeSupported && windowProbe.found && (
-                      <span className="px-1 rounded bg-emerald-500/20 text-emerald-300 font-bold text-[9px]">
-                        自動捕捉対応
-                      </span>
-                    )}
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {recordingProfile.presets.map((p) => {
+                      const isRec = p.id === recordingProfile.recommendedPresetId;
+                      const isSel = p.id === selectedPresetId;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => setSelectedPresetId(p.id)}
+                          className={`px-2 py-2 rounded-xl border text-left transition ${
+                            isSel
+                              ? "border-[#ff1155]/60 bg-[#ff1155]/12 text-white shadow-[0_0_16px_rgba(255,17,85,0.16)]"
+                              : "border-white/[0.06] bg-[#0e0e12] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.14]"
+                          }`}
+                        >
+                          <div className="font-bold text-[11px] flex items-center justify-between gap-1">
+                            <span>{p.width === 1280 ? "720p30" : `1080p${p.fps}`}</span>
+                            {isRec && (
+                              <span className="text-[9px] px-1 rounded bg-sky-500/20 text-sky-300 font-semibold">
+                                推奨
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
-                <div className="font-bold mt-0.5 flex items-center gap-1">
-                  {gameRunning ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <XCircle className="w-3.5 h-3.5 text-red-400" />
-                  )}
-                  <span className="truncate">
-                    {gameRunning
-                      ? `${recordingProfile?.gameProcessName} (PID:${recordingProfile?.gamePid}) ${isGameConnected ? "接続済" : ""}`
-                      : "ETS2 未起動（起動後「再診断」）"}
-                  </span>
-                </div>
-                {windowProbe?.found && windowProbe.width > 0 && (
-                  <div className="text-[10px] text-emerald-300/80 truncate mt-0.5">
-                    ウィンドウ検出: {windowProbe.title} ({windowProbe.width}x{windowProbe.height})
-                  </div>
-                )}
-              </div>
-            </div>
+              )}
 
-            {/* PC Spec & Quality Selector */}
-            {recordingProfile && (
-              <div className="p-2.5 rounded-lg bg-white/5 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-bold text-zinc-200">
-                    <Cpu className="w-3.5 h-3.5 text-sky-400" />
-                    <span>録画品質（PCスペック自動最適化 / 最低720p30fps）</span>
+              {/* Compact Recent History */}
+              {portalStatus && portalStatus.submissions.length > 0 && (
+                <div className="rounded-2xl bg-[#18181f]/75 backdrop-blur-xl border border-white/[0.08] p-3.5 space-y-2">
+                  <div className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-zinc-400" />
+                    直近の提出
                   </div>
-                  <span className="text-[10px] font-mono text-zinc-400">
-                    {recordingProfile.cpuThreads}スレッド / {recordingProfile.totalMemoryGb}GB RAM
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-3 gap-1.5">
-                  {recordingProfile.presets.map((p) => {
-                    const isRec = p.id === recordingProfile.recommendedPresetId;
-                    const isSel = p.id === selectedPresetId;
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => setSelectedPresetId(p.id)}
-                        className={`p-2 rounded-lg border text-left transition ${
-                          isSel
-                            ? "border-[#ff1155] bg-[#ff1155]/15 text-white"
-                            : "border-white/10 bg-black/30 text-zinc-300 hover:bg-white/10"
-                        }`}
+                  <div className="space-y-1.5">
+                    {portalStatus.submissions.slice(0, 2).map((s) => (
+                      <div
+                        key={s.id}
+                        className="px-2.5 py-2 rounded-xl bg-[#0e0e12] border border-white/[0.05] flex items-center justify-between gap-2 text-[11px]"
                       >
-                        <div className="font-bold text-[11px] flex items-center justify-between gap-1">
-                          <span>{p.width === 1280 ? "720p 30fps" : `${p.fps}fps 1080p`}</span>
-                          {isRec && (
-                            <span className="text-[9px] px-1 rounded bg-sky-500/25 text-sky-300">
-                              推奨
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-bold text-zinc-200">
+                              {s.examCode}
                             </span>
+                            <span className="text-zinc-500">· {s.attemptNumber}回目</span>
+                          </div>
+                          {s.instructorComment && (
+                            <p className="text-[10px] text-zinc-400 truncate mt-0.5">
+                              {s.instructorComment}
+                            </p>
                           )}
                         </div>
-                        <div className="text-[9px] text-zinc-400 mt-0.5 truncate">
-                          {p.description}
-                        </div>
-                      </button>
-                    );
-                  })}
+                        <span
+                          className={`px-2 py-0.5 rounded-full font-semibold text-[10px] shrink-0 ${
+                            s.status === "passed"
+                              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
+                              : s.status === "failed"
+                              ? "bg-red-500/15 text-red-300 border border-red-500/25"
+                              : "bg-amber-500/15 text-amber-300 border border-amber-500/25"
+                          }`}
+                        >
+                          {s.statusLabel}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-                <div className="text-[10px] text-sky-300/90">
-                  {recordingProfile.recommendationReason}
-                </div>
-              </div>
-            )}
-
-            {/* Strict Game Audio Only Guarantee Banner */}
-            <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <div className="flex flex-wrap items-center gap-2.5 font-bold text-emerald-300">
-                <span className="inline-flex items-center gap-1">
-                  <Volume2 className="w-3.5 h-3.5" /> ゲーム音声のみ収録 (ETS2限定)
-                </span>
-                <span className="inline-flex items-center gap-1 text-zinc-300">
-                  <MicOff className="w-3.5 h-3.5 text-zinc-400" /> マイク収録なし
-                </span>
-                <span className="inline-flex items-center gap-1 text-zinc-300">
-                  <MonitorOff className="w-3.5 h-3.5 text-zinc-400" /> 他アプリ/デスクトップ音声なし
-                </span>
-              </div>
-              <span className="text-[10px] text-zinc-400">
-                ※ 提出動画は7日後に自動削除
-              </span>
+              )}
             </div>
-
-            {nativeFallbackNotice && (
-              <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/35 text-[11px] text-amber-200 leading-relaxed">
-                {nativeFallbackNotice}
-              </div>
-            )}
-
-            <div className="p-2 rounded-lg bg-white/5 border border-white/10 text-[11px] text-zinc-300 leading-relaxed">
-              課題は <strong>「トラック運転の基本 - チャプター 5 最終試験（その 1・その 2 の両方）」</strong> です。
-              録画を止めずに <strong>その 1 → その 2 の両方</strong> をクリアしてから提出してください。
-              <strong>運転中はインテリア／リーンアウト視点のみ</strong>（完全静止時のみ全視点可）。
-              {windowProbe?.nativeSupported && windowProbe.found
-                ? " ETS2 ウィンドウとゲーム音声を自動で捕捉します（手動の画面選択は不要です）。"
-                : " 開始後の選択画面で ETS2 ウィンドウを選択してください。"}
-            </div>
-
-            <button
-              type="button"
-              disabled={!canStart}
-              onClick={handleStartExam}
-              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#ff1155] to-[#ff3377] hover:opacity-95 disabled:opacity-40 text-white font-black text-sm flex items-center justify-center gap-2 shadow-lg"
-            >
-              <Video className="w-4 h-4" />
-              <span>
-                {windowProbe?.nativeSupported && windowProbe.found
-                  ? `ETS2を自動捕捉して技能試験を開始 (${activePreset.fps}fps MP4)`
-                  : `ETS2画面を選択して技能試験を開始 (${activePreset.width}x${activePreset.height} ${activePreset.fps}fps)`}
-              </span>
-            </button>
-          </>
-        )}
-
-        {/* Recent Submissions */}
-        {portalStatus && portalStatus.submissions.length > 0 && (
-          <div className="space-y-1.5 pt-1">
-            <div className="text-[11px] font-bold text-zinc-400">直近の提出履歴</div>
-            {portalStatus.submissions.slice(0, 4).map((s) => (
-              <div
-                key={s.id}
-                className="p-2 rounded-lg bg-white/5 border border-white/10 flex items-center justify-between gap-2"
-              >
-                <div>
-                  <span className="font-mono font-bold mr-2">{s.examCode}</span>
-                  <span className="text-zinc-400">
-                    {s.attemptNumber}回目 ・ 切返{s.gearSwitchCount}回
-                  </span>
-                  {s.instructorComment && (
-                    <div className="text-[10px] text-zinc-300 mt-0.5 line-clamp-1">
-                      指導員: {s.instructorComment}
-                    </div>
-                  )}
-                </div>
-                <span
-                  className={`px-2 py-0.5 rounded font-bold text-[10px] shrink-0 ${
-                    s.status === "passed"
-                      ? "bg-emerald-500/20 text-emerald-400"
-                      : s.status === "failed"
-                      ? "bg-red-500/20 text-red-400"
-                      : "bg-amber-500/20 text-amber-400"
-                  }`}
-                >
-                  {s.statusLabel}
-                </span>
-              </div>
-            ))}
           </div>
         )}
-      </div>
+
+        {/* ==================== STEP 2: RECORDING (Obsidian Cockpit) ==================== */}
+        {step === "recording" && (
+          <div className="rounded-2xl bg-[#18181f]/80 backdrop-blur-xl border border-white/[0.1] p-4 sm:p-5 shadow-[0_12px_40px_rgba(0,0,0,0.45)] flex flex-col justify-between gap-4 flex-1">
+            {/* Top Recording Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/[0.08]">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#ff1155] text-white text-xs font-bold shadow-[0_0_16px_rgba(255,17,85,0.45)]">
+                  <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                  REC
+                </span>
+                <span className="font-mono font-bold text-sm text-white">{activeExamCode}</span>
+                <span className="px-2 py-0.5 rounded-lg bg-[#0e0e12] border border-white/[0.06] text-[11px] font-mono text-zinc-300">
+                  {recordingDimsRef.current.width}×{recordingDimsRef.current.height} ·{" "}
+                  {activePreset.fps}fps
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300 bg-emerald-500/12 border border-emerald-500/25 px-2.5 py-1 rounded-lg">
+                  <Volume2 className="w-3.5 h-3.5" />
+                  ゲーム音声のみ収録
+                </span>
+                <div className="font-mono tabular-nums text-xl sm:text-2xl font-bold text-white tracking-tight">
+                  {formatClock(liveStats?.elapsedSec ?? 0)}
+                </div>
+              </div>
+            </div>
+
+            {/* Dual-Scenario Exclusive Progress */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {SCENARIO_DEFS.map((sc) => {
+                const isCleared = clearedScenarios[sc.key];
+                const isCurrent = !isCleared && activeScenario === sc.key;
+                return (
+                  <div
+                    key={sc.key}
+                    className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-2 transition ${
+                      isCleared
+                        ? "bg-emerald-500/12 border-emerald-500/35"
+                        : isCurrent
+                        ? "bg-[#ff1155]/12 border-[#ff1155]/45 shadow-[0_0_18px_rgba(255,17,85,0.16)]"
+                        : "bg-[#0e0e12] border-white/[0.06]"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white">{sc.title}</div>
+                      <div className="text-[10px] text-zinc-400 truncate">{sc.subtitle}</div>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0 ${
+                        isCleared
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : isCurrent
+                          ? "bg-[#ff1155]/20 text-[#ff3377]"
+                          : "bg-white/[0.04] text-zinc-500"
+                      }`}
+                    >
+                      {isCleared ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          クリア検知
+                        </>
+                      ) : isCurrent ? (
+                        <>
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#ff1155] animate-pulse" />
+                          走行中
+                        </>
+                      ) : (
+                        "待機中"
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 4 Telemetry Gauges */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="rounded-xl bg-[#0e0e12] border border-white/[0.06] p-3 text-center">
+                <div className="text-[10px] text-zinc-400 flex items-center justify-center gap-1">
+                  <Gauge className="w-3 h-3" /> 速度
+                </div>
+                <div className="font-mono tabular-nums text-xl font-bold text-white mt-0.5">
+                  {Math.abs(telemetry.speed).toFixed(1)}
+                  <span className="text-[10px] font-normal text-zinc-500 ml-1">km/h</span>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-[#0e0e12] border border-white/[0.06] p-3 text-center">
+                <div className="text-[10px] text-zinc-400 flex items-center justify-center gap-1">
+                  <Eye className="w-3 h-3" /> 視点ルール
+                </div>
+                <div
+                  className={`text-sm font-bold mt-1.5 ${
+                    liveStats?.isMovingNow ? "text-sky-400" : "text-emerald-400"
+                  }`}
+                >
+                  {liveStats?.isMovingNow ? "車内 / 窓出しのみ" : "全視点可 (停車中)"}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-[#0e0e12] border border-white/[0.06] p-3 text-center">
+                <div className="text-[10px] text-zinc-400 flex items-center justify-center gap-1">
+                  <RotateCcw className="w-3 h-3" /> 切り返し
+                </div>
+                <div className="font-mono tabular-nums text-xl font-bold text-white mt-0.5">
+                  {liveStats?.gearSwitchCount ?? 0}
+                  <span className="text-[10px] font-normal text-zinc-500 ml-1">回</span>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-[#0e0e12] border border-white/[0.06] p-3 text-center">
+                <div className="text-[10px] text-zinc-400 flex items-center justify-center gap-1">
+                  <ShieldAlert className="w-3 h-3" /> 視点警告
+                </div>
+                <div
+                  className={`font-mono tabular-nums text-xl font-bold mt-0.5 ${
+                    liveAiViolationCount > 0 ? "text-red-400" : "text-emerald-400"
+                  }`}
+                >
+                  {liveAiViolationCount}
+                  <span className="text-[10px] font-normal text-zinc-500 ml-1">件</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Live AI Status Banner */}
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs ${
+                liveBanner.tone === "danger"
+                  ? "bg-red-500/15 border-red-500/40 text-red-100"
+                  : liveBanner.tone === "amber"
+                  ? "bg-amber-500/12 border-amber-500/35 text-amber-100"
+                  : liveBanner.tone === "emerald"
+                  ? "bg-emerald-500/12 border-emerald-500/35 text-emerald-100"
+                  : "bg-[#0e0e12] border-white/[0.08] text-zinc-200"
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <LiveBannerIcon
+                  className={`w-4 h-4 shrink-0 ${
+                    liveBanner.tone === "danger"
+                      ? "text-red-400"
+                      : liveBanner.tone === "amber"
+                      ? "text-amber-400"
+                      : liveBanner.tone === "emerald"
+                      ? "text-emerald-400"
+                      : liveBanner.tone === "info"
+                      ? "text-purple-400"
+                      : "text-zinc-400"
+                  }`}
+                />
+                <span className="font-medium leading-snug">{liveBanner.text}</span>
+              </div>
+            </div>
+
+            {/* Recording Controls Footer */}
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <button
+                type="button"
+                onClick={handleAbortExam}
+                className="px-4 py-2.5 rounded-xl bg-white/[0.05] hover:bg-red-500/15 border border-white/[0.1] hover:border-red-500/35 text-zinc-300 hover:text-red-300 text-xs font-semibold transition"
+              >
+                試験を中止
+              </button>
+
+              <button
+                type="button"
+                onClick={handleFinishAndSubmit}
+                className={`flex-1 max-w-md py-3 px-5 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition active:scale-[0.99] ${
+                  bothCleared
+                    ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950 shadow-[0_4px_20px_rgba(16,185,129,0.35)]"
+                    : "bg-gradient-to-r from-[#ff1155] to-[#ff3377] hover:brightness-110 text-white shadow-[0_4px_20px_rgba(255,17,85,0.32)]"
+                }`}
+              >
+                <Square className="w-4 h-4 fill-current" />
+                <span>試験を終了して提出</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== STEP 3: UPLOADING (Centered Bento) ==================== */}
+        {step === "uploading" && (
+          <div className="flex-1 flex items-center justify-center">
+            <div className="w-full max-w-md rounded-2xl bg-[#18181f]/80 backdrop-blur-xl border border-white/[0.08] p-6 shadow-[0_12px_40px_rgba(0,0,0,0.45)] space-y-5 text-center">
+              <div className="mx-auto w-14 h-14 rounded-2xl bg-[#ff1155]/15 border border-[#ff1155]/35 flex items-center justify-center shadow-[0_0_24px_rgba(255,17,85,0.25)]">
+                <UploadCloud className="w-7 h-7 text-[#ff1155] animate-bounce" />
+              </div>
+
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-white">
+                  試験データを提出しています
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  録画映像と走行データをサーバーへ安全に送信中です。
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs font-mono tabular-nums">
+                  <span className="text-zinc-400">
+                    {uploadProgress
+                      ? `${formatMb(uploadProgress.uploadedBytes)} / ${formatMb(
+                          uploadProgress.totalBytes
+                        )}`
+                      : "データを準備しています..."}
+                  </span>
+                  <span className="font-bold text-white text-sm">
+                    {uploadProgress ? `${uploadProgress.percent.toFixed(1)}%` : "--%"}
+                  </span>
+                </div>
+
+                <div className="h-2.5 rounded-full bg-[#0e0e12] border border-white/[0.06] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#ff1155] to-[#ff3377] transition-all duration-300"
+                    style={{ width: `${Math.max(4, uploadProgress?.percent ?? 8)}%` }}
+                  />
+                </div>
+              </div>
+
+              <p className="text-[11px] text-zinc-500">
+                送信が完了するまでアプリを閉じずにお待ちください。
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== STEP 4: ERROR (Retry Bento) ==================== */}
+        {step === "error" && (
+          <div className="flex-1 flex items-center justify-center">
+            <div className="w-full max-w-md rounded-2xl bg-[#18181f]/80 backdrop-blur-xl border border-amber-500/30 p-6 shadow-[0_12px_40px_rgba(0,0,0,0.45)] space-y-4 text-center">
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center">
+                <AlertTriangle className="w-6 h-6 text-amber-400" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-white">提出処理が中断されました</h2>
+                <p className="text-xs text-zinc-300 leading-relaxed">
+                  {errorMsg ||
+                    "通信状況などにより送信に失敗しました。録画はPC内に保持されています。"}
+                </p>
+              </div>
+              <div className="flex items-center justify-center gap-2 pt-1">
+                {pendingUploadArgs ? (
+                  <button
+                    type="button"
+                    onClick={() => executeUpload(pendingUploadArgs)}
+                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#ff1155] to-[#ff3377] text-white font-bold text-xs shadow-[0_4px_16px_rgba(255,17,85,0.3)] hover:brightness-110 transition"
+                  >
+                    再送信する
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setStep("ready")}
+                    className="px-5 py-2.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-white font-bold text-xs transition"
+                  >
+                    準備画面へ戻る
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== STEP 5: DONE (Centered Bento) ==================== */}
+        {step === "done" && (
+          <div className="flex-1 flex items-center justify-center">
+            <div className="w-full max-w-md rounded-2xl bg-[#18181f]/80 backdrop-blur-xl border border-emerald-500/30 p-6 shadow-[0_12px_40px_rgba(0,0,0,0.45)] space-y-4 text-center">
+              <div className="mx-auto w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center">
+                <CheckCircle2 className="w-7 h-7 text-emerald-400" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="text-base font-bold text-white">
+                  技能試験の提出が完了しました
+                </h2>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  {isTestMode
+                    ? "テスト提出として登録され、AI 一次チェックを開始しました。"
+                    : "AI 一次チェックの後、指導員が最終審査を行います。結果はポータルおよび Discord でお知らせします。"}
+                </p>
+              </div>
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setStep("ready")}
+                  className="px-5 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-zinc-100 font-semibold text-xs transition"
+                >
+                  試験トップへ戻る
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
     </div>
   );
 };
