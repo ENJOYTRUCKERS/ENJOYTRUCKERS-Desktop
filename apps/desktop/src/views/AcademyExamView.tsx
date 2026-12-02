@@ -71,6 +71,9 @@ interface UploadProgressPayload {
   uploadedBytes: number;
   totalBytes: number;
   percent: number;
+  speedBytesPerSec?: number;
+  etaSec?: number;
+  concurrency?: number;
 }
 
 interface LiveAiEvent {
@@ -129,6 +132,15 @@ function formatClock(sec: number): string {
 function formatMb(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 MB";
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatEta(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "まもなく完了";
+  const s = Math.ceil(sec);
+  if (s < 60) return `残り約 ${s}秒`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `残り約 ${m}分 ${rem}秒`;
 }
 
 function decodePcm16Base64ToFloat32(b64Str: string, channels: number): Float32Array[] {
@@ -241,12 +253,12 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       list.find((p) => p.id === selectedPresetId) ||
       list[0] || {
         id: "standard_720p30",
-        label: "標準 (720p / 30fps)",
+        label: "軽量・高速送信 (720p / 30fps)",
         width: 1280,
         height: 720,
         fps: 30,
-        videoBitrateBps: 2_500_000,
-        description: "試験最低要件",
+        videoBitrateBps: 1_800_000,
+        description: "最速アップロード向け",
       }
     );
   }, [recordingProfile, selectedPresetId]);
@@ -1771,6 +1783,19 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
                     style={{ width: `${Math.max(4, uploadProgress?.percent ?? 8)}%` }}
                   />
                 </div>
+
+                {uploadProgress && uploadProgress.phase === "uploading_video" && (uploadProgress.speedBytesPerSec ?? 0) > 0 && (
+                  <div className="text-[11px] font-mono tabular-nums text-zinc-400">
+                    {(uploadProgress.concurrency ?? 1) > 1 ? `${uploadProgress.concurrency}並列高速送信` : "送信中"}{" "}
+                    · {((uploadProgress.speedBytesPerSec ?? 0) / (1024 * 1024)).toFixed(1)} MB/s ·{" "}
+                    {formatEta(uploadProgress.etaSec ?? 0)}
+                  </div>
+                )}
+                {uploadProgress?.phase === "finalizing" && (
+                  <div className="text-[11px] font-mono tabular-nums text-emerald-400">
+                    サーバー側で最終統合・AI解析準備中...
+                  </div>
+                )}
               </div>
 
               <p className="text-[11px] text-zinc-500">

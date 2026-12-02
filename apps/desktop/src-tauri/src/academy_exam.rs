@@ -10,6 +10,8 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -67,47 +69,39 @@ pub fn detect_recording_profile() -> SystemRecordingProfile {
     let presets = vec![
         RecordingQualityPreset {
             id: "standard_720p30".to_string(),
-            label: "標準 (720p / 30fps)".to_string(),
+            label: "軽量・高速送信 (720p / 30fps)".to_string(),
             width: 1280,
             height: 720,
             fps: 30,
-            video_bitrate_bps: 2_500_000,
-            description: "試験最低要件・省負荷設定（約2.5 Mbps）".to_string(),
+            video_bitrate_bps: 1_800_000,
+            description: "最速アップロード向け・省負荷設定（約1.8 Mbps / 10分約135MB）".to_string(),
         },
         RecordingQualityPreset {
             id: "high_1080p30".to_string(),
-            label: "高画質 (1080p / 30fps)".to_string(),
+            label: "標準推奨 (1080p / 30fps)".to_string(),
             width: 1920,
             height: 1080,
             fps: 30,
-            video_bitrate_bps: 4_500_000,
-            description: "フルHD・文字やミラーが見やすい推奨設定（約4.5 Mbps）".to_string(),
+            video_bitrate_bps: 2_800_000,
+            description: "文字やミラーが鮮明かつ高速送信できる推奨設定（約2.8 Mbps / 10分約210MB）".to_string(),
         },
         RecordingQualityPreset {
             id: "ultra_1080p60".to_string(),
-            label: "最高画質 (1080p / 60fps)".to_string(),
+            label: "高画質 (1080p / 60fps)".to_string(),
             width: 1920,
             height: 1080,
             fps: 60,
-            video_bitrate_bps: 6_500_000,
-            description: "ハイスペックPC向け・滑らか60fps（約6.5 Mbps）".to_string(),
+            video_bitrate_bps: 4_500_000,
+            description: "滑らか60fps（約4.5 Mbps / 10分約335MB・送信時間長め）".to_string(),
         },
     ];
 
     let (recommended_preset_id, recommendation_reason) =
-        if cpu_threads >= 12 && total_memory_gb >= 15.5 {
-            (
-                "ultra_1080p60".to_string(),
-                format!(
-                    "CPU {}スレッド / メモリ {:.1}GB のハイスペック環境のため 1080p 60fps を自動選択しました。",
-                    cpu_threads, total_memory_gb
-                ),
-            )
-        } else if cpu_threads >= 6 && total_memory_gb >= 11.5 {
+        if cpu_threads >= 6 && total_memory_gb >= 11.5 {
             (
                 "high_1080p30".to_string(),
                 format!(
-                    "CPU {}スレッド / メモリ {:.1}GB のミドル〜ハイ環境のため 1080p 30fps を自動選択しました。",
+                    "CPU {}スレッド / メモリ {:.1}GB の環境のため、画質とアップロード速度のバランスに優れた 1080p 30fps（約2.8 Mbps）を標準推奨として選択しました。",
                     cpu_threads, total_memory_gb
                 ),
             )
@@ -115,7 +109,7 @@ pub fn detect_recording_profile() -> SystemRecordingProfile {
             (
                 "standard_720p30".to_string(),
                 format!(
-                    "CPU {}スレッド / メモリ {:.1}GB のため安定した動作を優先し 720p 30fps（最低保証品質）を自動選択しました。",
+                    "CPU {}スレッド / メモリ {:.1}GB のため安定した動作と高速送信を優先し 720p 30fps を自動選択しました。",
                     cpu_threads, total_memory_gb
                 ),
             )
@@ -221,6 +215,9 @@ pub struct AcademyUploadProgress {
     pub uploaded_bytes: u64,
     pub total_bytes: u64,
     pub percent: f64,
+    pub speed_bytes_per_sec: u64,
+    pub eta_sec: u64,
+    pub concurrency: usize,
 }
 
 pub struct AcademyExamRecorder {
@@ -1010,42 +1007,55 @@ async fn tokio_less_upload(
 ) -> Result<serde_json::Value, String> {
     let result = std::thread::spawn(move || -> Result<serde_json::Value, String> {
         const CHUNK_SIZE: usize = 8 * 1024 * 1024; // 8 MiB
+        const MAX_CONCURRENCY: usize = 4;
+
         let total_chunks = ((total_bytes as usize) + CHUNK_SIZE - 1) / CHUNK_SIZE;
+        let concurrency = total_chunks.saturating_sub(1).clamp(1, MAX_CONCURRENCY);
+
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(6)
+            .tcp_nodelay(true)
             .build()
             .map_err(|e| e.to_string())?;
 
-        let mut file = File::open(&video_path).map_err(|e| e.to_string())?;
-        let mut uploaded_bytes: u64 = 0;
-        let mut buf = vec![0u8; CHUNK_SIZE];
+        let chunk_url = format!("{}/api/desktop/academy-exam/{}/upload-chunk", base_url, exam_id);
+        let upload_start = Instant::now();
+        let uploaded_bytes = Arc::new(AtomicU64::new(0));
+        let completed_chunks = Arc::new(AtomicUsize::new(0));
 
-        for chunk_index in 0..total_chunks {
+        let upload_one_chunk = |chunk_index: usize, is_reset: bool| -> Result<(), String> {
             let offset = (chunk_index as u64) * (CHUNK_SIZE as u64);
-            file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
             let remaining = (total_bytes - offset) as usize;
             let to_read = remaining.min(CHUNK_SIZE);
-            file.read_exact(&mut buf[..to_read])
-                .map_err(|e| e.to_string())?;
-            let chunk_data = buf[..to_read].to_vec();
 
-            let chunk_url = format!("{}/api/desktop/academy-exam/{}/upload-chunk", base_url, exam_id);
+            let mut chunk_data = vec![0u8; to_read];
+            {
+                let mut f = File::open(&video_path).map_err(|e| e.to_string())?;
+                f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                f.read_exact(&mut chunk_data).map_err(|e| e.to_string())?;
+            }
+
             let mut last_err = String::new();
             let mut ok = false;
 
             for attempt in 0..3 {
-                let res = client
+                let mut req = client
                     .post(&chunk_url)
                     .header("Authorization", format!("Bearer {}", token))
                     .header("Content-Type", "application/octet-stream")
                     .header("X-Chunk-Index", chunk_index.to_string())
+                    .header("X-Chunk-Offset", offset.to_string())
                     .header("X-Total-Chunks", total_chunks.to_string())
                     .header("X-Total-Size", total_bytes.to_string())
                     .header("X-Mime-Type", &mime_type)
-                    .header("X-File-Name", &file_name)
-                    .body(chunk_data.clone())
-                    .send();
+                    .header("X-File-Name", &file_name);
 
+                if is_reset {
+                    req = req.header("X-Upload-Reset", "1");
+                }
+
+                let res = req.body(chunk_data.clone()).send();
                 match res {
                     Ok(r) if r.status().is_success() => {
                         ok = true;
@@ -1060,7 +1070,7 @@ async fn tokio_less_upload(
                         last_err = e.to_string();
                     }
                 }
-                std::thread::sleep(Duration::from_millis(800 * (attempt + 1) as u64));
+                std::thread::sleep(Duration::from_millis(600 * (attempt + 1) as u64));
             }
 
             if !ok {
@@ -1072,20 +1082,71 @@ async fn tokio_less_upload(
                 ));
             }
 
-            uploaded_bytes += to_read as u64;
-            let percent = ((uploaded_bytes as f64) / (total_bytes as f64)) * 100.0;
+            let done_bytes = uploaded_bytes.fetch_add(to_read as u64, Ordering::SeqCst) + to_read as u64;
+            let done_chunks = completed_chunks.fetch_add(1, Ordering::SeqCst) + 1;
+            let elapsed_sec = upload_start.elapsed().as_secs_f64().max(0.1);
+            let speed_bps = ((done_bytes as f64) / elapsed_sec) as u64;
+            let rem_bytes = total_bytes.saturating_sub(done_bytes);
+            let eta_sec = if speed_bps > 0 {
+                (rem_bytes + speed_bps - 1) / speed_bps
+            } else {
+                0
+            };
+            let percent = ((done_bytes as f64) / (total_bytes as f64)) * 100.0;
+
             let _ = app.emit(
                 "academy_upload_progress",
                 AcademyUploadProgress {
                     exam_id: exam_id.clone(),
                     phase: "uploading_video".to_string(),
-                    chunk_index: chunk_index + 1,
+                    chunk_index: done_chunks,
                     total_chunks,
-                    uploaded_bytes,
+                    uploaded_bytes: done_bytes,
                     total_bytes,
                     percent: (percent * 10.0).round() / 10.0,
+                    speed_bytes_per_sec: speed_bps,
+                    eta_sec,
+                    concurrency,
                 },
             );
+
+            Ok(())
+        };
+
+        // 1. 先頭チャンク(0)を先行送信し、サーバー側で .part ファイルを事前確保＆初期化（完全競合防止）
+        upload_one_chunk(0, true)?;
+
+        // 2. 残りのチャンクを最大4並列ワーカーでランダムアクセス一斉送信
+        if total_chunks > 1 {
+            let next_idx = AtomicUsize::new(1);
+            let abort_flag = AtomicBool::new(false);
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+            std::thread::scope(|s| {
+                for _ in 0..concurrency {
+                    s.spawn(|| {
+                        while !abort_flag.load(Ordering::Relaxed) {
+                            let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                            if idx >= total_chunks {
+                                break;
+                            }
+                            if let Err(err_msg) = upload_one_chunk(idx, false) {
+                                abort_flag.store(true, Ordering::SeqCst);
+                                if let Ok(mut g) = first_err.lock() {
+                                    if g.is_none() {
+                                        *g = Some(err_msg);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            if let Some(err_msg) = first_err.into_inner().ok().flatten() {
+                return Err(err_msg);
+            }
         }
 
         let _ = app.emit(
@@ -1098,6 +1159,9 @@ async fn tokio_less_upload(
                 uploaded_bytes: total_bytes,
                 total_bytes,
                 percent: 100.0,
+                speed_bytes_per_sec: 0,
+                eta_sec: 0,
+                concurrency,
             },
         );
 
