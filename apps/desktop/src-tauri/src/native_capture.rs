@@ -382,7 +382,7 @@ mod win_impl {
                         .bitrate(self.flags.video_bitrate_bps)
                         .frame_rate(self.flags.target_fps),
                     AudioSettingsBuilder::new()
-                        .bitrate(128_000)
+                        .bitrate(96_000)
                         .channel_count(2)
                         .sample_rate(AUDIO_SAMPLE_RATE as u32)
                         .bit_per_sample(16)
@@ -702,7 +702,7 @@ mod win_impl {
         };
 
         let safe_fps = fps.clamp(24, 60);
-        let safe_bitrate = video_bitrate_bps.clamp(1_500_000, 12_000_000);
+        let safe_bitrate = video_bitrate_bps.clamp(1_000_000, 12_000_000);
 
         let pcm_queue = Arc::new(Mutex::new(VecDeque::with_capacity(
             AUDIO_SAMPLE_RATE as usize * AUDIO_BLOCK_ALIGN * 2,

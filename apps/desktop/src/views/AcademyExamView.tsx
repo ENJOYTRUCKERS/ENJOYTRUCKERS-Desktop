@@ -71,6 +71,9 @@ interface UploadProgressPayload {
   uploadedBytes: number;
   totalBytes: number;
   percent: number;
+  speedBytesPerSec?: number;
+  etaSec?: number;
+  concurrency?: number;
 }
 
 interface LiveAiEvent {
@@ -129,6 +132,15 @@ function formatClock(sec: number): string {
 function formatMb(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 MB";
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatEta(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "まもなく完了";
+  const s = Math.ceil(sec);
+  if (s < 60) return `残り約 ${s}秒`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `残り約 ${m}分 ${rem}秒`;
 }
 
 function decodePcm16Base64ToFloat32(b64Str: string, channels: number): Float32Array[] {
@@ -241,12 +253,12 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       list.find((p) => p.id === selectedPresetId) ||
       list[0] || {
         id: "standard_720p30",
-        label: "標準 (720p / 30fps)",
+        label: "軽量・高速送信 (720p / 30fps)",
         width: 1280,
         height: 720,
         fps: 30,
-        videoBitrateBps: 2_500_000,
-        description: "試験最低要件",
+        videoBitrateBps: 1_800_000,
+        description: "最速アップロード向け",
       }
     );
   }, [recordingProfile, selectedPresetId]);
@@ -947,6 +959,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       const completePayload = {
         durationSec,
         modsClean: afterEnv.modsClean,
+        activeModsCount: afterEnv.activeModsCount,
+        activeMods: afterEnv.activeMods,
         siiAfterHash: afterEnv.siiHash,
         siiAfterMtime: afterEnv.siiMtime,
         siiDiff: {
@@ -1267,9 +1281,10 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
         {/* ==================== STEP 1: READY (Bento 2-Pane) ==================== */}
         {step === "ready" && (
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 flex-1 min-h-0">
-            {/* Left Column: Mission Brief + Rules + Start CTA */}
-            <div className="md:col-span-7 flex flex-col justify-between gap-3 rounded-2xl bg-[#18181f]/75 backdrop-blur-xl border border-white/[0.08] p-4 shadow-[0_8px_32px_rgba(0,0,0,0.35)]">
+          <div className="flex-1 flex items-center min-h-0">
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 w-full items-stretch">
+              {/* Left Column: Mission Brief + Rules + Start CTA */}
+              <div className="md:col-span-7 flex flex-col justify-between gap-4 rounded-2xl bg-[#18181f]/75 backdrop-blur-xl border border-white/[0.08] p-5 shadow-[0_8px_32px_rgba(0,0,0,0.35)]">
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#ff1155]/15 border border-[#ff1155]/35 text-[#ff3377] text-[10px] font-bold tracking-wide">
@@ -1389,6 +1404,10 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
                           ? "確認中..."
                           : isTestMode
                           ? "テスト権限 (制限なし)"
+                          : !portalStatus.isWrittenPassed
+                          ? "学科未合格"
+                          : portalStatus.unlimitedAttempts || portalStatus.totalLimit === null
+                          ? `合格済 · 上限なし (累計${portalStatus.totalAttempts}回)`
                           : `本日 ${portalStatus.todayAttempts}/${portalStatus.dailyLimit} ・ 残${portalStatus.remainingAttempts}`}
                       </span>
                     </span>
@@ -1548,6 +1567,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
                   </div>
                 </div>
               )}
+            </div>
             </div>
           </div>
         )}
@@ -1771,6 +1791,19 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
                     style={{ width: `${Math.max(4, uploadProgress?.percent ?? 8)}%` }}
                   />
                 </div>
+
+                {uploadProgress && uploadProgress.phase === "uploading_video" && (uploadProgress.speedBytesPerSec ?? 0) > 0 && (
+                  <div className="text-[11px] font-mono tabular-nums text-zinc-400">
+                    {(uploadProgress.concurrency ?? 1) > 1 ? `${uploadProgress.concurrency}並列高速送信` : "送信中"}{" "}
+                    · {((uploadProgress.speedBytesPerSec ?? 0) / (1024 * 1024)).toFixed(1)} MB/s ·{" "}
+                    {formatEta(uploadProgress.etaSec ?? 0)}
+                  </div>
+                )}
+                {uploadProgress?.phase === "finalizing" && (
+                  <div className="text-[11px] font-mono tabular-nums text-emerald-400">
+                    サーバー側で最終統合・AI解析準備中...
+                  </div>
+                )}
               </div>
 
               <p className="text-[11px] text-zinc-500">
