@@ -959,6 +959,8 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
       const completePayload = {
         durationSec,
         modsClean: afterEnv.modsClean,
+        activeModsCount: afterEnv.activeModsCount,
+        activeMods: afterEnv.activeMods,
         siiAfterHash: afterEnv.siiHash,
         siiAfterMtime: afterEnv.siiMtime,
         siiDiff: {
@@ -1279,9 +1281,10 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
 
         {/* ==================== STEP 1: READY (Bento 2-Pane) ==================== */}
         {step === "ready" && (
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 flex-1 min-h-0">
-            {/* Left Column: Mission Brief + Rules + Start CTA */}
-            <div className="md:col-span-7 flex flex-col justify-between gap-3 rounded-2xl bg-[#18181f]/75 backdrop-blur-xl border border-white/[0.08] p-4 shadow-[0_8px_32px_rgba(0,0,0,0.35)]">
+          <div className="flex-1 flex items-center min-h-0">
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 w-full items-stretch">
+              {/* Left Column: Mission Brief + Rules + Start CTA */}
+              <div className="md:col-span-7 flex flex-col justify-between gap-4 rounded-2xl bg-[#18181f]/75 backdrop-blur-xl border border-white/[0.08] p-5 shadow-[0_8px_32px_rgba(0,0,0,0.35)]">
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#ff1155]/15 border border-[#ff1155]/35 text-[#ff3377] text-[10px] font-bold tracking-wide">
@@ -1401,6 +1404,10 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
                           ? "確認中..."
                           : isTestMode
                           ? "テスト権限 (制限なし)"
+                          : !portalStatus.isWrittenPassed
+                          ? "学科未合格"
+                          : portalStatus.unlimitedAttempts || portalStatus.totalLimit === null
+                          ? `合格済 · 上限なし (累計${portalStatus.totalAttempts}回)`
                           : `本日 ${portalStatus.todayAttempts}/${portalStatus.dailyLimit} ・ 残${portalStatus.remainingAttempts}`}
                       </span>
                     </span>
@@ -1560,6 +1567,7 @@ export const AcademyExamView: React.FC<AcademyExamViewProps> = ({
                   </div>
                 </div>
               )}
+            </div>
             </div>
           </div>
         )}

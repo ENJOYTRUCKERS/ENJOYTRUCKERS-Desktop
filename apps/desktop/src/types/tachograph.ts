@@ -436,11 +436,12 @@ export interface AcademyExamStatusResponse {
   hasPendingReview?: boolean;
   isWrittenPassed: boolean;
   isPracticalPassed: boolean;
+  unlimitedAttempts?: boolean;
   totalAttempts: number;
-  remainingAttempts: number;
+  remainingAttempts: number | null;
   todayAttempts: number;
-  dailyLimit: number;
-  totalLimit: number;
+  dailyLimit: number | null;
+  totalLimit: number | null;
   steamAcademy1CompletedCount: number;
   steamAcademy1Total: number;
   submissions: AcademyExamStatusSubmission[];
