@@ -250,6 +250,10 @@ pub struct AcademyExamRecorder {
     prev_blinker_active: bool,
     prev_hazard_active: bool,
     is_moving_now: bool,
+    prev_x: Option<f64>,
+    prev_z: Option<f64>,
+    prev_valid_dmg: f64,
+    last_restart_sec: f64,
 }
 
 impl Default for AcademyExamRecorder {
@@ -287,6 +291,10 @@ impl AcademyExamRecorder {
             prev_blinker_active: false,
             prev_hazard_active: false,
             is_moving_now: false,
+            prev_x: None,
+            prev_z: None,
+            prev_valid_dmg: 0.0,
+            last_restart_sec: -10.0,
         }
     }
 
@@ -379,11 +387,39 @@ impl AcademyExamRecorder {
         let dmg_step = dmg - self.current_truck_damage;
         self.current_truck_damage = dmg;
 
+        let valid_pos = tel.x != 0.0 || tel.z != 0.0;
+        let dist_jump = if valid_pos {
+            match (self.prev_x, self.prev_z) {
+                (Some(px), Some(pz)) => ((tel.x - px).powi(2) + (tel.z - pz).powi(2)).sqrt(),
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let restart_flag: u8 = if (dist_jump > 15.0 || (dmg_step <= -0.005 && self.prev_valid_dmg >= 0.005))
+            && (t_sec - self.last_restart_sec >= 2.0)
+        {
+            self.last_restart_sec = t_sec;
+            1
+        } else {
+            0
+        };
+        if valid_pos {
+            self.prev_x = Some(tel.x);
+            self.prev_z = Some(tel.z);
+        }
+        self.prev_valid_dmg = dmg;
+
         let composite_g = (tel.g_lateral.powi(2) + tel.g_longitudinal.powi(2)).sqrt();
-        if (composite_g > 1.8 || dmg_step >= 0.005) && (t_sec - self.last_impact_sec >= 2.0) {
+        let impact_flag: u8 = if (composite_g > 1.8 || dmg_step >= 0.005)
+            && (t_sec - self.last_impact_sec >= 2.0)
+        {
             self.impact_count += 1;
             self.last_impact_sec = t_sec;
-        }
+            1
+        } else {
+            0
+        };
 
         let blinker_active = tel.lblinker || tel.rblinker;
         if blinker_active && !self.prev_blinker_active {
@@ -428,6 +464,28 @@ impl AcademyExamRecorder {
             serde_json::json!(if tel.rblinker { 1 } else { 0 }),
             serde_json::json!(if tel.hazard { 1 } else { 0 }),
             serde_json::json!(if tel.parking_brake { 1 } else { 0 }),
+            serde_json::json!((tel.y * 100.0).round() / 100.0),
+            serde_json::json!((tel.pitch * 1000.0).round() / 1000.0),
+            serde_json::json!((tel.roll * 1000.0).round() / 1000.0),
+            if tel.trailer_connected {
+                serde_json::json!((tel.trailer_y * 100.0).round() / 100.0)
+            } else {
+                serde_json::Value::Null
+            },
+            serde_json::json!(tel.engine_rpm.round()),
+            serde_json::json!(tel.rpm_limit.round()),
+            serde_json::json!((tel.effective_clutch * 1000.0).round() / 1000.0),
+            serde_json::json!((tel.input_steering * 1000.0).round() / 1000.0),
+            serde_json::json!((tel.input_throttle * 1000.0).round() / 1000.0),
+            serde_json::json!((tel.input_brake * 1000.0).round() / 1000.0),
+            serde_json::json!((tel.input_clutch * 1000.0).round() / 1000.0),
+            serde_json::json!(if tel.motor_brake { 1 } else { 0 }),
+            serde_json::json!((tel.retarder * 100.0).round() / 100.0),
+            serde_json::json!(if tel.engine_enabled { 1 } else { 0 }),
+            serde_json::json!(if tel.wheel_offroad { 1 } else { 0 }),
+            serde_json::json!(if tel.paused { 1 } else { 0 }),
+            serde_json::json!(impact_flag),
+            serde_json::json!(restart_flag),
         ];
 
         if self.trace_rows.len() < 15000 {
@@ -480,11 +538,14 @@ impl AcademyExamRecorder {
         let intervals = self.moving_intervals.clone();
 
         let payload = serde_json::json!({
-            "version": 1,
+            "version": 2,
             "columns": [
                 "t", "x", "z", "hdg", "tx", "tz", "thdg",
                 "spd", "gear", "steer", "thr", "brk",
-                "glat", "glong", "dmg", "lblk", "rblk", "haz", "pbrk"
+                "glat", "glong", "dmg", "lblk", "rblk", "haz", "pbrk",
+                "y", "pitch", "roll", "ty", "rpm", "rpmMax", "clutch",
+                "inSteer", "inThr", "inBrk", "inClutch",
+                "mbrk", "ret", "eng", "offrd", "paused", "imp", "rst"
             ],
             "rows": self.trace_rows,
         });
