@@ -575,6 +575,9 @@ impl AcademyExamRecorder {
             serde_json::json!(if tel.paused { 1 } else { 0 }),
             serde_json::json!(impact_flag),
             serde_json::json!(restart_flag),
+            serde_json::json!(if tel.low_beam { 1 } else { 0 }),
+            serde_json::json!(if tel.high_beam { 1 } else { 0 }),
+            serde_json::json!(if tel.parking_light { 1 } else { 0 }),
         ];
 
         if self.trace_rows.len() < 15000 {
@@ -635,7 +638,8 @@ impl AcademyExamRecorder {
                 "glat", "glong", "dmg", "lblk", "rblk", "haz", "pbrk",
                 "y", "pitch", "roll", "ty", "rpm", "rpmMax", "clutch",
                 "inSteer", "inThr", "inBrk", "inClutch",
-                "mbrk", "ret", "eng", "offrd", "paused", "imp", "rst"
+                "mbrk", "ret", "eng", "offrd", "paused", "imp", "rst",
+                "lbm", "hbm", "plgt"
             ],
             "rows": self.trace_rows,
         });
