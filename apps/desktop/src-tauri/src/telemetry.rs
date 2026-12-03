@@ -27,6 +27,18 @@ fn default_overlay_opacity() -> f64 {
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
+pub struct WheelConfigData {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub radius: f64,
+    pub steerable: bool,
+    pub powered: bool,
+    pub liftable: bool,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize, Debug)]
+#[serde(default)]
 pub struct TrailerData {
     pub index: usize,
     pub connected: bool,
@@ -44,6 +56,12 @@ pub struct TrailerData {
     pub body_type: String,
     #[serde(rename = "chainType")]
     pub chain_type: String,
+    pub brand_id: String,
+    pub brand: String,
+    pub id: String,
+    pub name: String,
+    pub hook_pos: Option<[f64; 3]>,
+    pub wheels: Vec<WheelConfigData>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
@@ -164,6 +182,8 @@ pub struct TelemetryData {
     pub trailer_roll: f64,
     pub trailer_body_type: String,
     pub trailer_chain_type: String,
+    pub trailer_hook_pos: Option<[f64; 3]>,
+    pub trailer_wheels: Vec<WheelConfigData>,
     pub trailers: Vec<TrailerData>,
 
     pub truck_brand_id: String,
@@ -172,6 +192,10 @@ pub struct TelemetryData {
     pub truck_name: String,
     pub license_plate: String,
     pub license_plate_country: String,
+    pub truck_cabin_pos: Option<[f64; 3]>,
+    pub truck_head_pos: Option<[f64; 3]>,
+    pub truck_hook_pos: Option<[f64; 3]>,
+    pub truck_wheels: Vec<WheelConfigData>,
 
     pub cargo_id: String,
     pub cargo_name: String,
