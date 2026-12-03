@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   verify-windows:
-    name: Verify C++ Plugin & Tauri App (windows-latest)
+    name: Verify C++ Plugin, Tauri App & Store Feature (windows-latest)
     runs-on: windows-latest
 
     steps:
@@ -53,6 +53,8 @@ jobs:
           npm ci
           npm run build
 
-      - name: Cargo Check Tauri Backend
+      - name: Cargo Check Direct & Store Builds
         working-directory: apps/desktop/src-tauri
-        run: cargo check
+        run: |
+          cargo check
+          cargo check --features store
