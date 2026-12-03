@@ -1,4 +1,4 @@
-name: Build, Sign (SignPath) & Release
+name: Build, Verify (Attestation + VirusTotal) & Release
 
 on:
   push:
@@ -11,8 +11,10 @@ permissions:
 
 jobs:
   build:
-    name: Build Unsigned Windows Binaries
+    name: Build Windows NSIS Installer, MSIX Store Package & Telemetry DLL
     runs-on: windows-latest
+    permissions:
+      contents: read
     outputs:
       artifact_id: ${{ steps.upload-unsigned.outputs.artifact-id }}
       version: ${{ steps.meta.outputs.version }}
@@ -37,6 +39,12 @@ jobs:
         run: |
           cl.exe /LD /MT /std:c++17 /I..\include enjoy_telemetry.cpp enjoy_telemetry.def user32.lib advapi32.lib shell32.lib wininet.lib /Fe:enjoy_telemetry.dll
 
+      - name: Bundle Compiled DLL into Tauri Resources
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path apps/desktop/src-tauri/resources | Out-Null
+          Copy-Item -Force "sdk/scs_sdk_1_16/enjoy_plugin/enjoy_telemetry.dll" "apps/desktop/src-tauri/resources/enjoy_telemetry.dll"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -56,11 +64,32 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
-      - name: Build Unsigned Tauri NSIS Installer
+      - name: Build Direct Windows NSIS Installer
         working-directory: apps/desktop
         run: npx tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
-      - name: Stage Unsigned Release Artifacts
+      - name: Build Microsoft Store Binary (--features store)
+        working-directory: apps/desktop
+        run: npx tauri build --no-bundle --features store
+
+      - name: Package Microsoft Store MSIX
+        shell: pwsh
+        env:
+          MS_STORE_PACKAGE_IDENTITY_NAME: ${{ vars.MS_STORE_PACKAGE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ vars.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ vars.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          $identity = if ($env:MS_STORE_PACKAGE_IDENTITY_NAME) { $env:MS_STORE_PACKAGE_IDENTITY_NAME } else { 'ENJOYTRUCKERS.Desktop' }
+          $publisher = if ($env:MS_STORE_PUBLISHER) { $env:MS_STORE_PUBLISHER } else { 'CN=ENJOYTRUCKERS' }
+          $display = if ($env:MS_STORE_PUBLISHER_DISPLAY_NAME) { $env:MS_STORE_PUBLISHER_DISPLAY_NAME } else { 'ENJOYTRUCKERS' }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File apps/desktop/msix/build-msix.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -PluginDllPath "sdk/scs_sdk_1_16/enjoy_plugin/enjoy_telemetry.dll" `
+            -PackageIdentityName $identity `
+            -Publisher $publisher `
+            -PublisherDisplayName $display
+
+      - name: Stage Release Artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path unsigned-release | Out-Null
@@ -71,8 +100,12 @@ jobs:
             throw "Missing built installer: $exe"
           }
           Copy-Item $exe "unsigned-release/ENJOYTRUCKERS_${ver}_x64-setup.exe"
+          $msix = "apps/desktop/src-tauri/target/msix/ENJOYTRUCKERS_${ver}_x64.msix"
+          if (Test-Path $msix) {
+            Copy-Item $msix "unsigned-release/ENJOYTRUCKERS_${ver}_x64.msix"
+          }
 
-      - name: Upload Unsigned Release Artifact
+      - name: Upload Build Artifact
         id: upload-unsigned
         uses: actions/upload-artifact@v4
         with:
@@ -81,11 +114,13 @@ jobs:
           retention-days: 7
 
   sign-and-release:
-    name: Authenticode Sign, Tauri Update Sign & Publish Release
+    name: Attest Provenance, Scan VirusTotal & Publish Release
     needs: build
     runs-on: windows-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout repository
@@ -103,7 +138,6 @@ jobs:
             echo "has_signpath=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_signpath=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::SignPath secrets are not configured yet; publishing unsigned binaries."
           fi
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             echo "has_tauri_key=true" >> "$GITHUB_OUTPUT"
@@ -111,7 +145,7 @@ jobs:
             echo "has_tauri_key=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Submit Signing Request to SignPath Foundation
+      - name: Submit Signing Request to SignPath (Optional)
         if: steps.cfg.outputs.has_signpath == 'true'
         uses: signpath/github-action-submit-signing-request@v3
         with:
@@ -130,20 +164,19 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Get-ChildItem -Path signed-release -Recurse -File | Copy-Item -Destination release-assets -Force
 
-      - name: Download Unsigned Binaries (Fallback Before SignPath Setup)
+      - name: Download Built Binaries
         if: steps.cfg.outputs.has_signpath != 'true'
         uses: actions/download-artifact@v4
         with:
           name: unsigned-release
           path: release-assets
 
-      - name: Setup Node.js for Tauri Updater Signature
-        if: steps.cfg.outputs.has_tauri_key == 'true'
+      - name: Setup Node.js for Updater Signature & Security Scan
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Generate Tauri Updater Signature (.sig) & latest.json AFTER Code Signing
+      - name: Generate Tauri Updater Signature (.sig) & latest.json
         if: steps.cfg.outputs.has_tauri_key == 'true'
         shell: bash
         env:
@@ -176,10 +209,73 @@ jobs:
             fs.writeFileSync("release-assets/latest.json", JSON.stringify(payload, null, 2) + "\n");
           ' "$SIG_CONTENT" "$EXE_NAME"
 
+      - name: Compute SHA-256 & Scan with VirusTotal
+        shell: bash
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          APP_VER: ${{ needs.build.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node scripts/scan-virustotal.mjs \
+            --dir release-assets \
+            --version "${APP_VER}" \
+            --repo "${REPO}" \
+            --commit "${GITHUB_SHA}" \
+            --workflow-url "${GITHUB_SERVER_URL}/${REPO}/actions/runs/${GITHUB_RUN_ID}" \
+            --release-url "https://github.com/${REPO}/releases/tag/v${APP_VER}" \
+            --built-on "github-hosted"
+
+      - name: Generate Release Verification Summary
+        shell: bash
+        env:
+          APP_VER: ${{ needs.build.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const manifest = JSON.parse(fs.readFileSync("release-assets/security-manifest.json", "utf8"));
+            const lines = [
+              `## ENJOYTRUCKERS Desktop ${manifest.version || "v" + process.env.APP_VER}`,
+              "",
+              "Built transparently on GitHub-hosted `windows-latest` runners from public source.",
+              "",
+              "### Verification & Checksums",
+              "| Artifact | SHA-256 | VirusTotal |",
+              "| :--- | :--- | :--- |",
+            ];
+            for (const key of ["installer", "msix", "plugin"]) {
+              const a = manifest.artifacts?.[key];
+              if (!a) continue;
+              const vtText = a.virusTotalStats?.status === "completed"
+                ? `[${a.virusTotalStats.malicious}/${a.virusTotalStats.totalEngines} detections](${a.virusTotalUrl})`
+                : `[Inspect on VirusTotal](${a.virusTotalUrl})`;
+              lines.push(`| \`${a.fileName}\` | \`${a.sha256}\` | ${vtText} |`);
+            }
+            lines.push("");
+            lines.push("### Verify Build Provenance (GitHub CLI)");
+            lines.push("```bash");
+            lines.push(`gh attestation verify ENJOYTRUCKERS_${process.env.APP_VER}_x64-setup.exe --repo ${process.env.REPO}`);
+            lines.push(`gh attestation verify enjoy_telemetry.dll --repo ${process.env.REPO}`);
+            lines.push("```");
+            fs.writeFileSync("release-notes.md", lines.join("\n") + "\n");
+          '
+
+      - name: Generate GitHub Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.exe
+            release-assets/*.msix
+            release-assets/enjoy_telemetry.dll
+            release-assets/SHA256SUMS.txt
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.build.outputs.version }}
           name: ENJOYTRUCKERS Desktop v${{ needs.build.outputs.version }}
+          body_path: release-notes.md
           files: release-assets/*
           generate_release_notes: true
