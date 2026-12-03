@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { enable, isEnabled } from "@tauri-apps/plugin-autostart";
-import { ask, message } from "@tauri-apps/plugin-dialog";
+import { ask, message, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
@@ -24,6 +24,7 @@ import {
   type DetectedGEvent,
   type DispatchEventItem,
   type DispatchOrderItem,
+  type DistributionInfo,
   type DtsViewId,
   type OverlayState,
   type RoadType,
@@ -818,6 +819,9 @@ function App() {
       })
       .catch(() => {});
 
+    let disposed = false;
+    let updateInterval: ReturnType<typeof setInterval> | null = null;
+
     const checkForAppUpdates = async () => {
       try {
         const update = await check();
@@ -840,8 +844,18 @@ function App() {
         // Ignore updater errors on dev machines
       }
     };
-    checkForAppUpdates();
-    const updateInterval = setInterval(checkForAppUpdates, 15 * 60 * 1000);
+
+    invoke<DistributionInfo>("get_distribution_info")
+      .then((info) => {
+        if (disposed || info.selfUpdaterEnabled === false) return;
+        checkForAppUpdates();
+        updateInterval = setInterval(checkForAppUpdates, 15 * 60 * 1000);
+      })
+      .catch(() => {
+        if (disposed) return;
+        checkForAppUpdates();
+        updateInterval = setInterval(checkForAppUpdates, 15 * 60 * 1000);
+      });
 
     invoke<AppConfig>("get_config")
       .then((cfg) => {
@@ -1015,7 +1029,8 @@ function App() {
     });
 
     return () => {
-      clearInterval(updateInterval);
+      disposed = true;
+      if (updateInterval) clearInterval(updateInterval);
       unlistenAuth.then((f) => f());
       unlistenWork.then((f) => f());
       unlistenOverlay.then((f) => f());
@@ -1788,6 +1803,35 @@ function App() {
     }
   };
 
+  const handleManualInstallPlugin = async () => {
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "ETS2 / ATS のインストールフォルダを選択",
+      });
+      if (!selected || Array.isArray(selected)) return;
+      setIsRepairingPlugin(true);
+      const rep = await invoke<SystemDiagnosticsReport>(
+        "install_plugin_to_directory",
+        { dirPath: selected }
+      );
+      setDiagnosticsReport(rep);
+      playDtsChime("confirm", voiceEnabledRef.current);
+      await message("テレメトリプラグイン (DLL / INI) の配置が完了しました。", {
+        title: "プラグイン配置完了",
+        kind: "info",
+      });
+    } catch (e) {
+      await message(String(e), {
+        title: "プラグイン配置エラー",
+        kind: "error",
+      });
+    } finally {
+      setIsRepairingPlugin(false);
+    }
+  };
+
   useEffect(() => {
     if (currentView === "diagnostics") {
       handleRunDiagnostics();
@@ -2140,6 +2184,7 @@ function App() {
           citySyncResult={citySyncResult}
           onRunDiagnostics={handleRunDiagnostics}
           onRepairPlugin={handleRepairPlugin}
+          onManualInstallPlugin={handleManualInstallPlugin}
           onFlushQueue={handleFlushQueue}
           onSyncDlc={() => syncInstalledDlcs(undefined, true)}
           onSyncCities={() => handleSyncCities(true, false)}

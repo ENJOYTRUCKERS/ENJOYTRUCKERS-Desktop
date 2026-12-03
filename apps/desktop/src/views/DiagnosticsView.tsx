@@ -15,6 +15,7 @@ interface DiagnosticsViewProps {
   citySyncResult: CitySyncSummary[] | null;
   onRunDiagnostics: () => void;
   onRepairPlugin: () => void;
+  onManualInstallPlugin: () => void;
   onFlushQueue: () => void;
   onSyncDlc: () => void;
   onSyncCities: () => void;
@@ -31,6 +32,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
   citySyncResult,
   onRunDiagnostics,
   onRepairPlugin,
+  onManualInstallPlugin,
   onFlushQueue,
   onSyncDlc,
   onSyncCities,
@@ -85,6 +87,35 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                 </span>
               </div>
             </div>
+
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between">
+                <span className="text-zinc-400">配布チャネル / 更新</span>
+                <span className="font-bold text-white">
+                  {report.distributionChannel === "microsoft_store"
+                    ? "Microsoft Store (MSIX・Store管理)"
+                    : "通常インストーラー版 (自動更新)"}
+                </span>
+              </div>
+              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                <span className="text-zinc-400">同梱DLL</span>
+                <span
+                  className={`font-mono font-bold ${
+                    report.bundledPluginAvailable ? "text-[#4ee05c]" : "text-zinc-300"
+                  }`}
+                >
+                  {report.bundledPluginAvailable
+                    ? `同梱済 (${report.bundledPluginSha256?.slice(0, 12) || "verified"})`
+                    : "ポータル同期"}
+                </span>
+              </div>
+            </div>
+
+            {report.lastError && (
+              <div className="bg-amber-950/60 border border-amber-500/60 p-2 text-[11px] text-amber-200 leading-relaxed">
+                {report.lastError}
+              </div>
+            )}
 
             {report.games.map((g) => (
               <div
@@ -178,9 +209,18 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
         )}
         <button
           type="button"
+          onClick={onManualInstallPlugin}
+          disabled={isRepairing}
+          className="ml-auto h-10 px-3 bg-[#4e4c73] hover:bg-[#5c5a86] text-white text-xs font-bold rounded-[2px]"
+          title="ETS2 / ATS のフォルダを手動で指定して DLL / INI を配置します"
+        >
+          手動フォルダ配置
+        </button>
+        <button
+          type="button"
           onClick={onRepairPlugin}
           disabled={isRepairing}
-          className="ml-auto h-10 px-4 bg-gradient-to-b from-[#55b9ea] to-[#3999cb] hover:from-[#65c4f2] hover:to-[#45a5d6] text-white text-xs font-bold rounded-[2px]"
+          className="h-10 px-4 bg-gradient-to-b from-[#55b9ea] to-[#3999cb] hover:from-[#65c4f2] hover:to-[#45a5d6] text-white text-xs font-bold rounded-[2px]"
         >
           {isRepairing ? "修復中..." : "DLL/INI修復"}
         </button>

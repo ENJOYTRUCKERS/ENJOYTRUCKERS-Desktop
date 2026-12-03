@@ -508,7 +508,8 @@ pub fn run() {
     let overlay_manager = overlay::OverlayManager::default();
     let hotkey_overlay_state = Arc::clone(&overlay_manager.state);
 
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -517,8 +518,14 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+
+    #[cfg(not(feature = "store"))]
+    if !plugin_manager::is_store_distribution() {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -644,7 +651,7 @@ pub fn run() {
 
             let startup_handle = app.handle().clone();
             thread::spawn(move || {
-                fix_plugin_config(&init_token);
+                let _ = fix_plugin_config(&startup_handle, &init_token);
                 let (_flushed, remaining) = recorder::flush_pending_uploads(&startup_handle);
                 let state = startup_handle.state::<AppState>();
                 if let Ok(mut ws) = state.work_state.lock() {
@@ -1075,8 +1082,10 @@ pub fn run() {
             flush_offline_queue,
             send_scs_input_command,
             plugin_manager::detect_installed_dlcs,
+            plugin_manager::get_distribution_info,
             plugin_manager::run_system_diagnostics,
             plugin_manager::repair_plugin_installation,
+            plugin_manager::install_plugin_to_directory,
             overlay::get_overlay_state,
             overlay::set_overlay_mode,
             overlay::toggle_overlay_click_through,
