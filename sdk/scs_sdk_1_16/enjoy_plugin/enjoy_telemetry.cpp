@@ -44,9 +44,21 @@ namespace {
 constexpr double kGravityMs2 = 9.80665;
 constexpr size_t kMaxTrailers = SCS_TELEMETRY_trailers_count; // 10
 constexpr size_t kTrackedWheels = 8;
+constexpr size_t kMaxConfigWheels = 16;
 constexpr size_t kMaxEventQueueSize = 64;
 constexpr uint64_t kEventTtlMs = 60000;
 constexpr uint64_t kDesktopStaleThresholdMs = 5000;
+
+struct WheelConfigState {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float radius = 0.0f;
+    bool steerable = false;
+    bool powered = false;
+    bool liftable = false;
+    bool has_pos = false;
+};
 
 struct TrailerState {
     bool connected = false;
@@ -62,6 +74,16 @@ struct TrailerState {
     float wear_wheels = 0.0f;
     char body_type[64] = {};
     char chain_type[32] = {};
+    char brand_id[64] = {};
+    char brand[64] = {};
+    char id[64] = {};
+    char name[128] = {};
+    bool has_hook_pos = false;
+    float hook_x = 0.0f;
+    float hook_y = 0.0f;
+    float hook_z = 0.0f;
+    uint32_t wheel_count = 0;
+    std::array<WheelConfigState, kMaxConfigWheels> wheels{};
 };
 
 struct TelemetryState {
@@ -200,6 +222,20 @@ struct TelemetryState {
     char license_plate[32] = {};
     char license_plate_country[64] = {};
     uint32_t retarder_steps = 0;
+    bool has_truck_cabin_pos = false;
+    float truck_cabin_x = 0.0f;
+    float truck_cabin_y = 0.0f;
+    float truck_cabin_z = 0.0f;
+    bool has_truck_head_pos = false;
+    float truck_head_x = 0.0f;
+    float truck_head_y = 0.0f;
+    float truck_head_z = 0.0f;
+    bool has_truck_hook_pos = false;
+    float truck_hook_x = 0.0f;
+    float truck_hook_y = 0.0f;
+    float truck_hook_z = 0.0f;
+    uint32_t truck_wheel_count = 0;
+    std::array<WheelConfigState, kMaxConfigWheels> truck_wheels{};
 
     char cargo_id[64] = {};
     char cargo_name[128] = {};
@@ -351,6 +387,50 @@ void AppendJsonBool(std::string& out, const char* key, bool val, bool leadingCom
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%s\"%s\":%s", leadingComma ? "," : "", key, val ? "true" : "false");
     out.append(buf);
+}
+
+void AppendJsonVec3(std::string& out, const char* key, float x, float y, float z, bool leadingComma = true) {
+    char buf[160];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%s\"%s\":[%.4f,%.4f,%.4f]",
+        leadingComma ? "," : "",
+        key,
+        FiniteOrZero(x),
+        FiniteOrZero(y),
+        FiniteOrZero(z));
+    out.append(buf);
+}
+
+void AppendJsonWheelsArray(
+    std::string& out,
+    const char* key,
+    const std::array<WheelConfigState, kMaxConfigWheels>& wheels,
+    uint32_t count,
+    bool leadingComma = true) {
+    if (leadingComma) out.push_back(',');
+    out.push_back('"');
+    out.append(key);
+    out.append("\":[");
+    const size_t limit = std::min<size_t>(count, kMaxConfigWheels);
+    bool first = true;
+    for (size_t i = 0; i < limit; ++i) {
+        const WheelConfigState& w = wheels[i];
+        if (!w.has_pos) continue;
+        if (!first) out.push_back(',');
+        first = false;
+        out.push_back('{');
+        AppendJsonDouble(out, "x", w.x, false);
+        AppendJsonDouble(out, "y", w.y);
+        AppendJsonDouble(out, "z", w.z);
+        AppendJsonDouble(out, "radius", w.radius);
+        AppendJsonBool(out, "steerable", w.steerable);
+        AppendJsonBool(out, "powered", w.powered);
+        AppendJsonBool(out, "liftable", w.liftable);
+        out.push_back('}');
+    }
+    out.push_back(']');
 }
 
 std::string SerializeNamedAttributesJson(const scs_named_value_t* attributes) {
@@ -565,6 +645,10 @@ std::string BuildDesktopJson(
     AppendJsonDouble(out, "trailer_roll", t0.roll);
     AppendJsonString(out, "trailer_body_type", t0.body_type);
     AppendJsonString(out, "trailer_chain_type", t0.chain_type);
+    if (t0.has_hook_pos) {
+        AppendJsonVec3(out, "trailer_hook_pos", t0.hook_x, t0.hook_y, t0.hook_z);
+    }
+    AppendJsonWheelsArray(out, "trailer_wheels", t0.wheels, t0.wheel_count);
 
     // Multi-trailer array (0..9)
     out.append(",\"trailers\":[");
@@ -590,6 +674,14 @@ std::string BuildDesktopJson(
         AppendJsonDouble(out, "wear_wheels", tr.wear_wheels);
         AppendJsonString(out, "bodyType", tr.body_type);
         AppendJsonString(out, "chainType", tr.chain_type);
+        AppendJsonString(out, "brand_id", tr.brand_id);
+        AppendJsonString(out, "brand", tr.brand);
+        AppendJsonString(out, "id", tr.id);
+        AppendJsonString(out, "name", tr.name);
+        if (tr.has_hook_pos) {
+            AppendJsonVec3(out, "hook_pos", tr.hook_x, tr.hook_y, tr.hook_z);
+        }
+        AppendJsonWheelsArray(out, "wheels", tr.wheels, tr.wheel_count);
         out.push_back('}');
     }
     out.push_back(']');
@@ -601,6 +693,16 @@ std::string BuildDesktopJson(
     AppendJsonString(out, "license_plate", copy.license_plate);
     AppendJsonString(out, "license_plate_country", copy.license_plate_country);
     AppendJsonInt(out, "retarder_steps", static_cast<long long>(copy.retarder_steps));
+    if (copy.has_truck_cabin_pos) {
+        AppendJsonVec3(out, "truck_cabin_pos", copy.truck_cabin_x, copy.truck_cabin_y, copy.truck_cabin_z);
+    }
+    if (copy.has_truck_head_pos) {
+        AppendJsonVec3(out, "truck_head_pos", copy.truck_head_x, copy.truck_head_y, copy.truck_head_z);
+    }
+    if (copy.has_truck_hook_pos) {
+        AppendJsonVec3(out, "truck_hook_pos", copy.truck_hook_x, copy.truck_hook_y, copy.truck_hook_z);
+    }
+    AppendJsonWheelsArray(out, "truck_wheels", copy.truck_wheels, copy.truck_wheel_count);
 
     AppendJsonString(out, "cargo_id", copy.cargo_id);
     AppendJsonString(out, "cargo_name", copy.cargo_name);
@@ -1228,6 +1330,11 @@ SCSAPI_VOID telemetry_configuration(const scs_event_t event, const void* const e
         current_state.license_plate[0] = '\0';
         current_state.license_plate_country[0] = '\0';
         current_state.retarder_steps = 0;
+        current_state.has_truck_cabin_pos = false;
+        current_state.has_truck_head_pos = false;
+        current_state.has_truck_hook_pos = false;
+        current_state.truck_wheel_count = 0;
+        current_state.truck_wheels.fill(WheelConfigState{});
 
         for (const scs_named_value_t* cur = info->attributes; cur && cur->name; ++cur) {
             if (cur->value.type == SCS_VALUE_TYPE_string) {
@@ -1249,10 +1356,47 @@ SCSAPI_VOID telemetry_configuration(const scs_event_t event, const void* const e
                     current_state.rpm_limit = cur->value.value_float.value;
                 } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_fuel_capacity) == 0) {
                     current_state.fuel_capacity = cur->value.value_float.value;
+                } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_radius) == 0 && cur->index < kMaxConfigWheels) {
+                    current_state.truck_wheels[cur->index].radius = cur->value.value_float.value;
                 }
             } else if (cur->value.type == SCS_VALUE_TYPE_u32) {
                 if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_retarder_step_count) == 0) {
                     current_state.retarder_steps = cur->value.value_u32.value;
+                } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count) == 0) {
+                    current_state.truck_wheel_count = std::min<uint32_t>(cur->value.value_u32.value, static_cast<uint32_t>(kMaxConfigWheels));
+                }
+            } else if (cur->value.type == SCS_VALUE_TYPE_bool && cur->index < kMaxConfigWheels) {
+                const bool bv = (cur->value.value_bool.value != 0);
+                if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_steerable) == 0) {
+                    current_state.truck_wheels[cur->index].steerable = bv;
+                } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_powered) == 0) {
+                    current_state.truck_wheels[cur->index].powered = bv;
+                } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_liftable) == 0) {
+                    current_state.truck_wheels[cur->index].liftable = bv;
+                }
+            } else if (cur->value.type == SCS_VALUE_TYPE_fvector) {
+                const auto& v = cur->value.value_fvector;
+                if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_cabin_position) == 0) {
+                    current_state.has_truck_cabin_pos = true;
+                    current_state.truck_cabin_x = v.x;
+                    current_state.truck_cabin_y = v.y;
+                    current_state.truck_cabin_z = v.z;
+                } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_head_position) == 0) {
+                    current_state.has_truck_head_pos = true;
+                    current_state.truck_head_x = v.x;
+                    current_state.truck_head_y = v.y;
+                    current_state.truck_head_z = v.z;
+                } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position) == 0) {
+                    current_state.has_truck_hook_pos = true;
+                    current_state.truck_hook_x = v.x;
+                    current_state.truck_hook_y = v.y;
+                    current_state.truck_hook_z = v.z;
+                } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position) == 0 && cur->index < kMaxConfigWheels) {
+                    WheelConfigState& wc = current_state.truck_wheels[cur->index];
+                    wc.x = v.x;
+                    wc.y = v.y;
+                    wc.z = v.z;
+                    wc.has_pos = true;
                 }
             }
         }
@@ -1269,12 +1413,56 @@ SCSAPI_VOID telemetry_configuration(const scs_event_t event, const void* const e
             TrailerState& tr = current_state.trailers[slot];
             tr.body_type[0] = '\0';
             tr.chain_type[0] = '\0';
+            tr.brand_id[0] = '\0';
+            tr.brand[0] = '\0';
+            tr.id[0] = '\0';
+            tr.name[0] = '\0';
+            tr.has_hook_pos = false;
+            tr.wheel_count = 0;
+            tr.wheels.fill(WheelConfigState{});
             for (const scs_named_value_t* cur = info->attributes; cur && cur->name; ++cur) {
                 if (cur->value.type == SCS_VALUE_TYPE_string) {
                     if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_body_type) == 0) {
                         CopySafeStr(tr.body_type, sizeof(tr.body_type), cur->value.value_string.value);
                     } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_chain_type) == 0) {
                         CopySafeStr(tr.chain_type, sizeof(tr.chain_type), cur->value.value_string.value);
+                    } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_brand_id) == 0) {
+                        CopySafeStr(tr.brand_id, sizeof(tr.brand_id), cur->value.value_string.value);
+                    } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_brand) == 0) {
+                        CopySafeStr(tr.brand, sizeof(tr.brand), cur->value.value_string.value);
+                    } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_id) == 0) {
+                        CopySafeStr(tr.id, sizeof(tr.id), cur->value.value_string.value);
+                    } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_name) == 0) {
+                        CopySafeStr(tr.name, sizeof(tr.name), cur->value.value_string.value);
+                    }
+                } else if (cur->value.type == SCS_VALUE_TYPE_u32) {
+                    if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count) == 0) {
+                        tr.wheel_count = std::min<uint32_t>(cur->value.value_u32.value, static_cast<uint32_t>(kMaxConfigWheels));
+                    }
+                } else if (cur->value.type == SCS_VALUE_TYPE_float && cur->index < kMaxConfigWheels) {
+                    if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_radius) == 0) {
+                        tr.wheels[cur->index].radius = cur->value.value_float.value;
+                    }
+                } else if (cur->value.type == SCS_VALUE_TYPE_bool && cur->index < kMaxConfigWheels) {
+                    const bool bv = (cur->value.value_bool.value != 0);
+                    if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_steerable) == 0) {
+                        tr.wheels[cur->index].steerable = bv;
+                    } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_liftable) == 0) {
+                        tr.wheels[cur->index].liftable = bv;
+                    }
+                } else if (cur->value.type == SCS_VALUE_TYPE_fvector) {
+                    const auto& v = cur->value.value_fvector;
+                    if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position) == 0) {
+                        tr.has_hook_pos = true;
+                        tr.hook_x = v.x;
+                        tr.hook_y = v.y;
+                        tr.hook_z = v.z;
+                    } else if (std::strcmp(cur->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position) == 0 && cur->index < kMaxConfigWheels) {
+                        WheelConfigState& wc = tr.wheels[cur->index];
+                        wc.x = v.x;
+                        wc.y = v.y;
+                        wc.z = v.z;
+                        wc.has_pos = true;
                     }
                 }
             }

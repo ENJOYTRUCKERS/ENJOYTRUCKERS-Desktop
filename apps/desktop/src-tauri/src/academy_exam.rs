@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::game_audio;
 use crate::plugin_manager::{collect_steamapps_dirs, get_documents_dirs};
-use crate::telemetry::TelemetryData;
+use crate::telemetry::{TelemetryData, WheelConfigData};
 use crate::AppState;
 use sysinfo::System;
 
@@ -220,6 +220,27 @@ pub struct AcademyUploadProgress {
     pub concurrency: usize,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AcademyVehicleMeta {
+    pub truck_brand_id: String,
+    pub truck_brand: String,
+    pub truck_id: String,
+    pub truck_name: String,
+    pub truck_cabin_pos: Option<[f64; 3]>,
+    pub truck_head_pos: Option<[f64; 3]>,
+    pub truck_hook_pos: Option<[f64; 3]>,
+    pub truck_wheels: Vec<WheelConfigData>,
+    pub trailer_brand_id: String,
+    pub trailer_brand: String,
+    pub trailer_id: String,
+    pub trailer_name: String,
+    pub trailer_body_type: String,
+    pub trailer_chain_type: String,
+    pub trailer_hook_pos: Option<[f64; 3]>,
+    pub trailer_wheels: Vec<WheelConfigData>,
+}
+
 pub struct AcademyExamRecorder {
     pub active: bool,
     pub exam_id: String,
@@ -251,6 +272,7 @@ pub struct AcademyExamRecorder {
     prev_z: Option<f64>,
     prev_valid_dmg: f64,
     last_restart_sec: f64,
+    vehicle_meta: AcademyVehicleMeta,
 }
 
 impl Default for AcademyExamRecorder {
@@ -292,6 +314,74 @@ impl AcademyExamRecorder {
             prev_z: None,
             prev_valid_dmg: 0.0,
             last_restart_sec: -10.0,
+            vehicle_meta: AcademyVehicleMeta::default(),
+        }
+    }
+
+    fn update_vehicle_meta(&mut self, tel: &TelemetryData) {
+        if !tel.truck_brand_id.is_empty() {
+            self.vehicle_meta.truck_brand_id = tel.truck_brand_id.clone();
+        }
+        if !tel.truck_brand.is_empty() {
+            self.vehicle_meta.truck_brand = tel.truck_brand.clone();
+        }
+        if !tel.truck_id.is_empty() {
+            self.vehicle_meta.truck_id = tel.truck_id.clone();
+        }
+        if !tel.truck_name.is_empty() {
+            self.vehicle_meta.truck_name = tel.truck_name.clone();
+        }
+        if let Some(pos) = tel.truck_cabin_pos {
+            self.vehicle_meta.truck_cabin_pos = Some(pos);
+        }
+        if let Some(pos) = tel.truck_head_pos {
+            self.vehicle_meta.truck_head_pos = Some(pos);
+        }
+        if let Some(pos) = tel.truck_hook_pos {
+            self.vehicle_meta.truck_hook_pos = Some(pos);
+        }
+        if !tel.truck_wheels.is_empty() {
+            self.vehicle_meta.truck_wheels = tel.truck_wheels.clone();
+        }
+
+        let t0 = tel.trailers.first();
+        if let Some(tr) = t0 {
+            if !tr.brand_id.is_empty() {
+                self.vehicle_meta.trailer_brand_id = tr.brand_id.clone();
+            }
+            if !tr.brand.is_empty() {
+                self.vehicle_meta.trailer_brand = tr.brand.clone();
+            }
+            if !tr.id.is_empty() {
+                self.vehicle_meta.trailer_id = tr.id.clone();
+            }
+            if !tr.name.is_empty() {
+                self.vehicle_meta.trailer_name = tr.name.clone();
+            }
+            if !tr.body_type.is_empty() {
+                self.vehicle_meta.trailer_body_type = tr.body_type.clone();
+            }
+            if !tr.chain_type.is_empty() {
+                self.vehicle_meta.trailer_chain_type = tr.chain_type.clone();
+            }
+            if let Some(pos) = tr.hook_pos {
+                self.vehicle_meta.trailer_hook_pos = Some(pos);
+            }
+            if !tr.wheels.is_empty() {
+                self.vehicle_meta.trailer_wheels = tr.wheels.clone();
+            }
+        }
+        if !tel.trailer_body_type.is_empty() {
+            self.vehicle_meta.trailer_body_type = tel.trailer_body_type.clone();
+        }
+        if !tel.trailer_chain_type.is_empty() {
+            self.vehicle_meta.trailer_chain_type = tel.trailer_chain_type.clone();
+        }
+        if let Some(pos) = tel.trailer_hook_pos {
+            self.vehicle_meta.trailer_hook_pos = Some(pos);
+        }
+        if !tel.trailer_wheels.is_empty() {
+            self.vehicle_meta.trailer_wheels = tel.trailer_wheels.clone();
         }
     }
 
@@ -300,6 +390,7 @@ impl AcademyExamRecorder {
         self.active = true;
         self.exam_id = exam_id;
         self.started_instant = Some(Instant::now());
+        self.update_vehicle_meta(tel);
         let initial_dmg = max_truck_damage(tel);
         self.start_truck_damage = initial_dmg;
         self.current_truck_damage = initial_dmg;
@@ -310,6 +401,7 @@ impl AcademyExamRecorder {
         if !self.active {
             return;
         }
+        self.update_vehicle_meta(tel);
         let now = Instant::now();
         if let Some(prev) = self.last_sample_instant {
             if now.duration_since(prev) < Duration::from_millis(480) {
@@ -536,6 +628,7 @@ impl AcademyExamRecorder {
 
         let payload = serde_json::json!({
             "version": 2,
+            "vehicle": self.vehicle_meta,
             "columns": [
                 "t", "x", "z", "hdg", "tx", "tz", "thdg",
                 "spd", "gear", "steer", "thr", "brk",
