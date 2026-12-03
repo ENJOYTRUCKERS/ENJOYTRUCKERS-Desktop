@@ -136,7 +136,8 @@ async function fetchVtFileReport(sha256, apiKey) {
     typeof attrs.last_analysis_date === 'number'
       ? new Date(attrs.last_analysis_date * 1000).toISOString()
       : new Date().toISOString();
-  return parseVirusTotalStats(stats, scannedAt, 'completed');
+  const parsed = parseVirusTotalStats(stats, scannedAt, 'completed');
+  return parsed.totalEngines > 0 ? parsed : null;
 }
 
 async function uploadAndPollVtFile(filePath, sha256, apiKey) {
@@ -188,7 +189,10 @@ async function uploadAndPollVtFile(filePath, sha256, apiKey) {
         typeof attrs.date === 'number'
           ? new Date(attrs.date * 1000).toISOString()
           : new Date().toISOString();
-      return parseVirusTotalStats(attrs.stats, scannedAt, 'completed');
+      const parsed = parseVirusTotalStats(attrs.stats, scannedAt, 'completed');
+      if (parsed.totalEngines > 0) {
+        return parsed;
+      }
     }
   }
 
