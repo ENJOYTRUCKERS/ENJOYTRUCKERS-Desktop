@@ -290,12 +290,26 @@ export interface GameDiagnosticEntry {
   iniPortOk: boolean;
 }
 
+export interface DistributionInfo {
+  channel: string;
+  isPackagedMsix: boolean;
+  selfUpdaterEnabled: boolean;
+  bundledPluginAvailable: boolean;
+  bundledPluginSha256: string | null;
+  appVersion: string;
+}
+
 export interface SystemDiagnosticsReport {
   tokenConfigured: boolean;
   portalReachable: boolean;
   pendingQueueCount: number;
   localTelemetryPort: number;
   companionPort: number;
+  distributionChannel?: string;
+  selfUpdaterEnabled?: boolean;
+  bundledPluginAvailable?: boolean;
+  bundledPluginSha256?: string | null;
+  lastError?: string | null;
   games: GameDiagnosticEntry[];
 }
 

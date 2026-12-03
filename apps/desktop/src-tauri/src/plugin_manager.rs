@@ -3,9 +3,102 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tauri::Manager;
 
 use crate::recorder::count_pending_queue_files;
 use crate::telemetry::{read_app_config, PORTAL_BASE_URL};
+
+#[cfg(target_os = "windows")]
+pub fn is_msix_packaged() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentPackageFullName(
+            package_full_name_length: *mut u32,
+            package_full_name: *mut u16,
+        ) -> i32;
+    }
+    let mut len: u32 = 0;
+    let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+    // ERROR_SUCCESS (0) or ERROR_INSUFFICIENT_BUFFER (122) indicates MSIX/AppX package identity
+    rc == 0 || rc == 122
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_msix_packaged() -> bool {
+    false
+}
+
+pub fn is_store_distribution() -> bool {
+    cfg!(feature = "store") || is_msix_packaged()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+pub fn resolve_bundled_plugin_dll(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let candidates = [
+        app.path()
+            .resource_dir()
+            .ok()
+            .map(|d| d.join("resources").join("enjoy_telemetry.dll")),
+        app.path()
+            .resource_dir()
+            .ok()
+            .map(|d| d.join("enjoy_telemetry.dll")),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("resources").join("enjoy_telemetry.dll"))),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("enjoy_telemetry.dll"))),
+    ];
+
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+pub fn load_bundled_plugin_dll(app: &tauri::AppHandle) -> Option<(Vec<u8>, String)> {
+    let path = resolve_bundled_plugin_dll(app)?;
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let hash = sha256_hex(&bytes);
+    Some((bytes, hash))
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DistributionInfo {
+    pub channel: String,
+    pub is_packaged_msix: bool,
+    pub self_updater_enabled: bool,
+    pub bundled_plugin_available: bool,
+    pub bundled_plugin_sha256: Option<String>,
+    pub app_version: String,
+}
+
+#[tauri::command]
+pub fn get_distribution_info(app: tauri::AppHandle) -> DistributionInfo {
+    let is_packaged_msix = is_msix_packaged();
+    let is_store = is_store_distribution();
+    let bundled = load_bundled_plugin_dll(&app);
+    DistributionInfo {
+        channel: if is_store {
+            "microsoft_store".to_string()
+        } else {
+            "direct".to_string()
+        },
+        is_packaged_msix,
+        self_updater_enabled: !is_store,
+        bundled_plugin_available: bundled.is_some(),
+        bundled_plugin_sha256: bundled.map(|(_, hash)| hash),
+        app_version: app.package_info().version.to_string(),
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DetectedDlc {
@@ -38,6 +131,11 @@ pub struct SystemDiagnosticsReport {
     pub pending_queue_count: usize,
     pub local_telemetry_port: u16,
     pub companion_port: u16,
+    pub distribution_channel: String,
+    pub self_updater_enabled: bool,
+    pub bundled_plugin_available: bool,
+    pub bundled_plugin_sha256: Option<String>,
+    pub last_error: Option<String>,
     pub games: Vec<GameDiagnosticEntry>,
 }
 
@@ -363,13 +461,18 @@ pub fn detect_installed_dlcs() -> DlcDetectionResult {
     result
 }
 
-pub fn write_plugin_ini(plugin_dir: &Path, token: &str) {
+pub fn write_plugin_ini_checked(plugin_dir: &Path, token: &str) -> Result<(), String> {
     let ini_path = plugin_dir.join("enjoy_telemetry.ini");
     let new_content = format!(
         "[Settings]\nToken={}\nServerIP=127.0.0.1\nServerPort=3001\n",
         token
     );
-    let _ = fs::write(ini_path, new_content);
+    fs::write(&ini_path, new_content)
+        .map_err(|e| format!("{} の書き込みに失敗しました: {}", ini_path.display(), e))
+}
+
+pub fn write_plugin_ini(plugin_dir: &Path, token: &str) {
+    let _ = write_plugin_ini_checked(plugin_dir, token);
 }
 
 pub fn update_plugin_token(token: &str) {
@@ -387,64 +490,162 @@ pub fn update_plugin_token(token: &str) {
     }
 }
 
-pub fn fix_plugin_config(token: &str) {
+fn resolve_plugin_dll_bytes(app: &tauri::AppHandle) -> (Option<Vec<u8>>, Option<String>) {
+    if let Some((bytes, _hash)) = load_bundled_plugin_dll(app) {
+        return (Some(bytes), None);
+    }
+
+    if is_store_distribution() {
+        return (
+            None,
+            Some("Store/MSIX 版には同梱プラグイン DLL が見つかりませんでした。".to_string()),
+        );
+    }
+
     let dll_url = format!("{}/downloads/enjoy_telemetry.dll", PORTAL_BASE_URL);
-    let dll_bytes = reqwest::blocking::Client::builder()
+    let downloaded = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
         .ok()
         .and_then(|client| client.get(&dll_url).send().ok())
         .and_then(|res| {
             if res.status().is_success() {
-                res.bytes().ok()
+                res.bytes().ok().map(|b| b.to_vec())
             } else {
                 None
             }
         });
 
-    for game_dir in find_installed_game_dirs() {
-        let plugin_dir = game_dir.join("bin").join("win_x64").join("plugins");
-        if !plugin_dir.exists() {
-            let _ = fs::create_dir_all(&plugin_dir);
-        }
-        if plugin_dir.exists() {
-            if let Some(bytes) = &dll_bytes {
-                let dll_path = plugin_dir.join("enjoy_telemetry.dll");
-                let new_hash = Sha256::digest(bytes.as_ref());
-                let should_write = match fs::read(&dll_path) {
-                    Ok(existing) => Sha256::digest(&existing).as_slice() != new_hash.as_slice(),
-                    Err(_) => true,
-                };
-                if should_write {
-                    let _ = fs::write(&dll_path, bytes);
-                }
-            }
-
-            let ini_path = plugin_dir.join("enjoy_telemetry.ini");
-            let mut current_token = token.to_string();
-            if current_token.trim().is_empty() {
-                current_token = "UnknownToken".to_string();
-                if let Ok(content) = fs::read_to_string(&ini_path) {
-                    for line in content.lines() {
-                        if let Some(raw_tok) = line.strip_prefix("Token=") {
-                            let trimmed = raw_tok.trim();
-                            if !trimmed.is_empty() {
-                                current_token = trimmed.to_string();
-                            }
-                        }
-                    }
-                }
-            }
-            write_plugin_ini(&plugin_dir, &current_token);
-        }
+    match downloaded {
+        Some(bytes) if !bytes.is_empty() => (Some(bytes), None),
+        _ => (
+            None,
+            Some("enjoy_telemetry.dll を取得できませんでした（同梱・ポータル共に未取得）。".to_string()),
+        ),
     }
 }
 
-#[tauri::command]
-pub fn run_system_diagnostics(app: tauri::AppHandle) -> SystemDiagnosticsReport {
-    let cfg = read_app_config(&app);
+fn resolve_effective_ini_token(plugin_dir: &Path, token: &str) -> String {
+    let trimmed = token.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let ini_path = plugin_dir.join("enjoy_telemetry.ini");
+    if let Ok(content) = fs::read_to_string(&ini_path) {
+        for line in content.lines() {
+            if let Some(raw_tok) = line.strip_prefix("Token=") {
+                let t = raw_tok.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    "UnknownToken".to_string()
+}
+
+fn install_plugin_into_dir(
+    plugin_dir: &Path,
+    token: &str,
+    dll_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    if !plugin_dir.exists() {
+        fs::create_dir_all(plugin_dir).map_err(|e| {
+            format!(
+                "プラグインフォルダ ({}) を作成できませんでした: {}（ゲーム実行中やアクセス権不足の可能性があります）",
+                plugin_dir.display(),
+                e
+            )
+        })?;
+    }
+
+    if let Some(bytes) = dll_bytes {
+        let dll_path = plugin_dir.join("enjoy_telemetry.dll");
+        let new_hash = Sha256::digest(bytes);
+        let should_write = match fs::read(&dll_path) {
+            Ok(existing) => Sha256::digest(&existing).as_slice() != new_hash.as_slice(),
+            Err(_) => true,
+        };
+        if should_write {
+            fs::write(&dll_path, bytes).map_err(|e| {
+                format!(
+                    "enjoy_telemetry.dll ({}) の書き込みに失敗しました: {}（ETS2/ATS 起動中は上書きできません）",
+                    dll_path.display(),
+                    e
+                )
+            })?;
+        }
+    }
+
+    let current_token = resolve_effective_ini_token(plugin_dir, token);
+    write_plugin_ini_checked(plugin_dir, &current_token)
+}
+
+pub fn fix_plugin_config(app: &tauri::AppHandle, token: &str) -> Option<String> {
+    let (dll_bytes, fetch_err) = resolve_plugin_dll_bytes(app);
+    let mut errors: Vec<String> = Vec::new();
+    if let Some(err) = fetch_err {
+        errors.push(err);
+    }
+
+    let game_dirs = find_installed_game_dirs();
+    for game_dir in game_dirs {
+        let plugin_dir = game_dir.join("bin").join("win_x64").join("plugins");
+        if let Err(err) = install_plugin_into_dir(&plugin_dir, token, dll_bytes.as_deref()) {
+            errors.push(err);
+        }
+    }
+
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join(" / "))
+    }
+}
+
+fn resolve_manual_plugin_dir(selected: &Path) -> Result<PathBuf, String> {
+    let name_lower = selected
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if name_lower == "plugins" {
+        if let Some(parent) = selected.parent() {
+            let parent_name = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if parent_name == "win_x64" {
+                return Ok(selected.to_path_buf());
+            }
+        }
+    }
+
+    if name_lower == "win_x64" {
+        return Ok(selected.join("plugins"));
+    }
+
+    let win_x64 = selected.join("bin").join("win_x64");
+    if win_x64.is_dir() {
+        return Ok(win_x64.join("plugins"));
+    }
+
+    Err(format!(
+        "選択されたフォルダ ({}) に bin\\win_x64 が見つかりません。ETS2 または ATS のゲームインストールフォルダを選択してください。",
+        selected.display()
+    ))
+}
+
+fn build_diagnostics_report(
+    app: &tauri::AppHandle,
+    last_error: Option<String>,
+) -> SystemDiagnosticsReport {
+    let cfg = read_app_config(app);
     let token_configured = !cfg.telemetry_token.trim().is_empty();
-    let pending_queue_count = count_pending_queue_files(&app);
+    let pending_queue_count = count_pending_queue_files(app);
+    let dist = get_distribution_info(app.clone());
 
     let time_url = format!("{}/api/desktop/time", PORTAL_BASE_URL);
     let portal_reachable = reqwest::blocking::Client::builder()
@@ -496,13 +697,46 @@ pub fn run_system_diagnostics(app: tauri::AppHandle) -> SystemDiagnosticsReport 
         pending_queue_count,
         local_telemetry_port: 3001,
         companion_port: 3002,
+        distribution_channel: dist.channel,
+        self_updater_enabled: dist.self_updater_enabled,
+        bundled_plugin_available: dist.bundled_plugin_available,
+        bundled_plugin_sha256: dist.bundled_plugin_sha256,
+        last_error,
         games,
     }
 }
 
 #[tauri::command]
+pub fn run_system_diagnostics(app: tauri::AppHandle) -> SystemDiagnosticsReport {
+    build_diagnostics_report(&app, None)
+}
+
+#[tauri::command]
 pub fn repair_plugin_installation(app: tauri::AppHandle) -> SystemDiagnosticsReport {
     let cfg = read_app_config(&app);
-    fix_plugin_config(&cfg.telemetry_token);
-    run_system_diagnostics(app)
+    let err = fix_plugin_config(&app, &cfg.telemetry_token);
+    build_diagnostics_report(&app, err)
+}
+
+#[tauri::command]
+pub fn install_plugin_to_directory(
+    app: tauri::AppHandle,
+    dir_path: String,
+) -> Result<SystemDiagnosticsReport, String> {
+    let trimmed = dir_path.trim();
+    if trimmed.is_empty() {
+        return Err("フォルダパスが指定されていません。".to_string());
+    }
+    let selected = PathBuf::from(trimmed);
+    let plugin_dir = resolve_manual_plugin_dir(&selected)?;
+    let (dll_bytes, fetch_err) = resolve_plugin_dll_bytes(&app);
+    if dll_bytes.is_none() {
+        return Err(fetch_err.unwrap_or_else(|| {
+            "enjoy_telemetry.dll を取得できませんでした。".to_string()
+        }));
+    }
+
+    let cfg = read_app_config(&app);
+    install_plugin_into_dir(&plugin_dir, &cfg.telemetry_token, dll_bytes.as_deref())?;
+    Ok(build_diagnostics_report(&app, None))
 }
